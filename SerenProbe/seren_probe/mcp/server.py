@@ -51,7 +51,9 @@ def mount_mcp_routes(app: FastAPI) -> object:
         )
 
     mcp = FastMCP("seren-probe")
-    impl = ProbeToolImpl(app.state)
+    # The app itself too: every tool past the first three calls Probe's own
+    # route in-process (tools.py, "ONE IMPLEMENTATION, CALLED IN-PROCESS").
+    impl = ProbeToolImpl(app.state, app)
     register_tools(mcp, impl)
 
     # -- Bug 1: the double-/mcp footgun --

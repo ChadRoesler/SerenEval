@@ -24,8 +24,14 @@ need to solve a problem the rest of the app doesn't either.
 from __future__ import annotations
 
 import threading
+import time
 
 _lock = threading.Lock()
+# When anything on the board last changed (monotonic clock; 0.0 = never). The
+# MCP jobs read it to tell a run that is going from one that died between
+# stores and left declared rows open: a corpus row can wait hours for its
+# turn, so the question is whether the BOARD moves, not whether that row does.
+_last_change = 0.0
 # store_name -> {"phase": "seed"|"eval", "current": int, "total": int, "done": bool}
 _state: dict[str, dict] = {}
 # store_name -> that store's finished metrics snapshot, published as soon as its
@@ -37,6 +43,7 @@ def clear_all() -> None:
     """Wipe every row. Called at the START of /eval/seed and /eval/run so a
     stale row from a previous, unrelated run can never bleed into a new one."""
     with _lock:
+        _touch()
         _state.clear()
         _partials.clear()
 
@@ -54,6 +61,7 @@ def detail(store: str, **fields) -> None:
     Merged, not replaced, so a caller can set q_total once and bump q_done after.
     """
     with _lock:
+        _touch()
         row = _state.get(store)
         if row is not None:
             row.setdefault("detail", {}).update(fields)
@@ -73,6 +81,7 @@ def publish(store: str, snapshot: dict) -> None:
     and internally consistent. Read these to peek; read /eval/results to conclude.
     """
     with _lock:
+        _touch()
         _partials[store] = dict(snapshot)
 
 
@@ -86,6 +95,7 @@ def start(store: str, phase: str, total: int) -> None:
     """Declare a store's total BEFORE work begins, so X/Y has a denominator
     from the very first poll instead of flickering in a few seconds late."""
     with _lock:
+        _touch()
         _state[store] = {"phase": phase, "current": 0, "total": max(0, int(total)), "done": False}
 
 
@@ -93,6 +103,7 @@ def bump(store: str, delta: int = 1) -> None:
     """Advance one store's counter. Cheap and lock-scoped tight -- called once
     per seeded item or per question scored, potentially thousands of times."""
     with _lock:
+        _touch()
         row = _state.get(store)
         if row is not None:
             row["current"] += delta
@@ -115,6 +126,7 @@ def finish(store: str) -> None:
     full-but-done bar is fine -- its real outcome rides the re-raised error and the
     results table, not this counter."""
     with _lock:
+        _touch()
         row = _state.get(store)
         if row is not None:
             row["done"] = True
@@ -125,3 +137,16 @@ def snapshot() -> dict[str, dict]:
     """A plain-dict copy, safe to serialize straight to JSON."""
     with _lock:
         return {name: dict(row) for name, row in _state.items()}
+
+
+def _touch() -> None:
+    """Called under _lock by every writer."""
+    global _last_change
+    _last_change = time.monotonic()
+
+
+def seconds_since_change() -> float | None:
+    """How long the board has been still, or None if nothing has ever been
+    written to it in this process."""
+    with _lock:
+        return None if not _last_change else time.monotonic() - _last_change

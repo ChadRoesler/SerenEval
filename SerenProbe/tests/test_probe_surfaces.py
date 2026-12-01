@@ -85,15 +85,21 @@ def test_run_evaluation_with_no_topology_refuses_instead_of_ImportError(client):
     assert "No topology is running" in out["error"]
 
 
-def test_run_evaluation_goes_through_the_same_path_as_the_route(client, monkeypatch):
+def test_run_evaluation_goes_through_the_same_path_as_the_route(client, monkeypatch, tmp_path):
+    # A job now (tools.py, "JOBS"): it lands in the ledger, so keep that in tmp.
+    from seren_probe.runtime.docker_env import configure_state_dir
+    monkeypatch.setenv("SEREN_PROBE_STATE_DIR", str(tmp_path / "state"))
+    configure_state_dir("")
     calls = _pretend_topology_is_up(client.app, monkeypatch)
     impl = ProbeToolImpl(client.app.state)
-    out = asyncio.run(impl.run_evaluation(max_parallel_stores=2))
+    out = asyncio.run(impl.run_evaluation(max_parallel_stores=2, wait_seconds=10))
     assert out["ok"] is True, out
+    assert out["job"]["state"] == "done", out
     assert calls and calls[0]["max_parallel_stores"] == 2
     assert calls[0]["seed"] is False, "an already-seeded pod is scored as-is"
-    assert "q_detail" not in out["results"]["stores"]["L"], "the tool returns the lean shape"
-    assert "seed_skipped" in out["results"]
+    assert "seed_skipped" in out["job"]["outcome"]
+    assert out["job"]["outcome"]["run_id"], "the finished eval is in the ledger"
+    assert "q_detail" not in impl.get_eval_results()["stores"]["L"], "the tool returns the lean shape"
 
 
 def test_get_eval_results_sees_what_the_route_scored(client, monkeypatch):
@@ -122,8 +128,10 @@ def test_the_route_and_the_tool_share_one_implementation(client, monkeypatch):
     monkeypatch.setattr(route_mod, "run_topology_eval", _spy)
     monkeypatch.setattr(tool_mod, "run_topology_eval", _spy)
     assert client.post("/eval/run", json={"reseed": True}).status_code == 400
-    asyncio.run(ProbeToolImpl(client.app.state).run_evaluation(reseed=True))
+    out = asyncio.run(ProbeToolImpl(client.app.state).run_evaluation(reseed=True, wait_seconds=10))
     assert len(seen) == 2 and all(b["reseed"] for b in seen)
+    assert out["ok"] is False and out["job"]["state"] == "failed"
+    assert "No topology is running" in out["job"]["error"]
 
 
 def test_get_store_config_reports_the_topology_not_a_literal_five(client, monkeypatch):
