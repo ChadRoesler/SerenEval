@@ -83,6 +83,24 @@ _SEARCH_TIMEOUT = float(os.environ.get("SEREN_PROBE_SEARCH_TIMEOUT", "120"))
 # the nuc (CPU only) a 48-operation review ran past the 30 s every other write gets,
 # and both Vellmarch slices died in seeding with a bare "timed out" (20 Oct 2026).
 _DRAFT_TIMEOUT = float(os.environ.get("SEREN_PROBE_DRAFT_TIMEOUT", "300"))
+# Every other write (a seed /fact, /short, /configure) and every plain GET. Quick on
+# their own; but a topology with several twins of one store starts them all at once,
+# and on a CPU-only box a write that lands while the embedders are still loading can
+# run past 30 s. That killed three configs of a ten-config run with a bare "timed
+# out" (29 Nov 2026), so both ceilings are settable, and a timeout now says which call.
+_WRITE_TIMEOUT = float(os.environ.get("SEREN_PROBE_WRITE_TIMEOUT", "30"))
+_READ_TIMEOUT = float(os.environ.get("SEREN_PROBE_READ_TIMEOUT", "30"))
+
+
+def _timed(verb: str, url: str, path: str, timeout: float, setting: str, call):
+    """Run one HTTP call; a timeout names the call, its ceiling and the setting
+    that moves it, where httpx alone says only "timed out"."""
+    try:
+        return call()
+    except httpx.TimeoutException as e:
+        raise httpx.TimeoutException(
+            f"{verb} {url}{path} timed out after {timeout:g} s (raise {setting})",
+            request=getattr(e, "_request", None)) from e
 
 
 # ── Transport ─────────────────────────────────────────────────────────────
@@ -99,18 +117,20 @@ def post(url: str, path: str, body: dict) -> dict:
     # SCC; a draft submit or review is the one slow write; every other write is quick.
     # Give the slow ones their own budgets, keep the rest tight.
     if path.rstrip("/").endswith("/search") or path == "/search":
-        timeout = _SEARCH_TIMEOUT
+        timeout, setting = _SEARCH_TIMEOUT, "SEREN_PROBE_SEARCH_TIMEOUT"
     elif path.startswith("/drafts"):
-        timeout = _DRAFT_TIMEOUT
+        timeout, setting = _DRAFT_TIMEOUT, "SEREN_PROBE_DRAFT_TIMEOUT"
     else:
-        timeout = 30.0
-    resp = httpx.post(f"{url}{path}", json=body, timeout=timeout)
+        timeout, setting = _WRITE_TIMEOUT, "SEREN_PROBE_WRITE_TIMEOUT"
+    resp = _timed("POST", url, path, timeout, setting,
+                  lambda: httpx.post(f"{url}{path}", json=body, timeout=timeout))
     resp.raise_for_status()
     return resp.json() if resp.content else {}
 
 
 def get(url: str, path: str) -> dict:
-    resp = httpx.get(f"{url}{path}", timeout=30.0)
+    resp = _timed("GET", url, path, _READ_TIMEOUT, "SEREN_PROBE_READ_TIMEOUT",
+                  lambda: httpx.get(f"{url}{path}", timeout=_READ_TIMEOUT))
     resp.raise_for_status()
     return resp.json() if resp.content else {}
 
