@@ -101,14 +101,16 @@ async def list_runs(request: Request, kind: str | None = None, bundle: str | Non
 
 
 @router.get("/runs/{run_id}")
-async def get_run(request: Request, run_id: str):
+async def get_run(request: Request, run_id: str, slim: bool = False):
     """One run: the record with its results leaned for the wire (the drill-down
-    rows stay on disk) and its per-tag table."""
+    rows stay on disk) and its per-tag table. slim=true also leaves out the
+    per-question arrays and the repeated docket blocks: the aggregates only."""
     from ..runtime import ledger
     rec = ledger.load_run(run_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"no run {run_id!r}")
-    return {**rec, "results": _lean(rec.get("results") or {})}
+    results = rec.get("results") or {}
+    return {**rec, "results": ledger.slim(results) if slim else _lean(results)}
 
 
 @router.delete("/runs/{run_id}")

@@ -36,7 +36,7 @@ from .docker_env import state_dir
 logger = logging.getLogger(__name__)
 
 KINDS = ("eval", "regrade")
-_SKIP_METRICS = {"k", "question_count"}        # shape, not score
+_SKIP_METRICS = {"k", "question_count", "count"}        # shape, not score
 
 
 def runs_dir() -> Path:
@@ -52,16 +52,47 @@ def _stamp(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
 
 
+def _numbers(d: Any) -> dict[str, float]:
+    return {k: float(v) for k, v in (d.items() if isinstance(d, dict) else ())
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and k not in _SKIP_METRICS}
+
+
 def headline(results: dict) -> dict[str, dict[str, float]]:
-    """Per store, every numeric metric at the top of its snapshot (hit_rate,
-    recall, ndcg, docket_coverage, stale_rate... whatever this build grades),
-    so the ledger does not have to know the metric list and go stale with it."""
+    """Per store, every numeric metric it was graded on: the scores in its
+    `aggregate` (hit_rate, mrr, ndcg, docket_coverage...) and the counts beside
+    it (empty_pass_rate, stale_rate...), whatever this build grades, so the
+    ledger does not have to know the metric list and go stale with it.
+
+    The scores sit in `aggregate`, one level down. Until 1 Dec 2026 this read
+    only the top of the snapshot, which on a real run holds the empty-question
+    counts and nothing else: the run list, a run's own table and every compare
+    showed no score at all, while the tests, whose results kept their scores at
+    the top, passed."""
     out: dict[str, dict[str, float]] = {}
     for name, snap in (results.get("stores") or {}).items():
         if not isinstance(snap, dict):
             continue
-        out[name] = {k: float(v) for k, v in snap.items()
-                     if isinstance(v, (int, float)) and not isinstance(v, bool) and k not in _SKIP_METRICS}
+        out[name] = {**_numbers(snap), **_numbers(snap.get("aggregate"))}
+    return out
+
+
+def slim(results: dict) -> dict:
+    """A run's results at a size that can be read: each store's aggregate and
+    what kind of store it is, without the per-question arrays (a number per
+    question per metric) or the drill-down rows, and without the surroundings
+    block repeated under every docket column (each corpus keeps its own).
+    Results of another shape (a regrade sweep's tables) come back as they are."""
+    if not isinstance(results, dict):
+        return results
+    out = dict(results)
+    if isinstance(results.get("stores"), dict):
+        out["stores"] = {name: ({k: v for k, v in snap.items() if k not in ("q_detail", "per_query")}
+                                if isinstance(snap, dict) else snap)
+                         for name, snap in results["stores"].items()}
+    docket = results.get("docket")
+    if isinstance(docket, dict) and isinstance(docket.get("columns"), list):
+        out["docket"] = {**docket, "columns": [({k: v for k, v in c.items() if k != "surroundings"}
+                                                if isinstance(c, dict) else c) for c in docket["columns"]]}
     return out
 
 
@@ -169,7 +200,15 @@ def _read(path: Path) -> Optional[dict]:
     except (OSError, ValueError) as exc:                   # noqa: BLE001
         logger.warning("could not read run %s: %s", path.name, exc)
         return None
-    return rec if isinstance(rec, dict) and rec.get("id") else None
+    if not isinstance(rec, dict) or not rec.get("id"):
+        return None
+    # The headline is read again from the results kept beside it, so a run
+    # recorded before the scores were read from `aggregate` shows them too. A
+    # run that travelled without its results keeps the headline it came with.
+    fresh = headline(rec["results"]) if isinstance(rec.get("results"), dict) else {}
+    if any(fresh.values()):
+        rec["headline"] = fresh
+    return rec
 
 
 def list_runs(*, kind: Optional[str] = None, bundle: Optional[str] = None,

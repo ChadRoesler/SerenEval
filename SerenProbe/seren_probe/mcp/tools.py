@@ -250,7 +250,7 @@ class ProbeToolImpl:
     async def run_evaluation(self, reseed: bool = False,
                              max_parallel_stores: int = 8,
                              max_parallel_questions: int = 1,
-                             wait_seconds: int = 0) -> dict:
+                             wait_seconds: int = 0, note: str = "") -> dict:
         """Score every store in the running topology against the active
         ProbeConfig's questions. A JOB: returns a job id at once (or the
         outcome, if it finishes within wait_seconds, max 240); probe_progress
@@ -259,14 +259,17 @@ class ProbeToolImpl:
         Probe never evaluates - or seeds - stores it did not start itself. The
         first eval on a fresh pod seeds it; after that it scores as-is. Pass
         reseed=true only to stack a SECOND copy of the corpus on purpose -
-        seeding is additive. Hours on a big corpus.
+        seeding is additive. Hours on a big corpus. `note` is kept on the run
+        in the ledger: say what this run is FOR ("flat word score against
+        bm25"), because a month on the numbers alone will not.
         """
         if not (getattr(self.app_state, "topology_state", None)
                 and getattr(self.app_state, "compiled_topology", None)):
             return {"ok": False, "error": str(NoTopologyRunning())}
         body = {"reseed": bool(reseed),
                 "max_parallel_stores": int(max_parallel_stores),
-                "max_parallel_questions": int(max_parallel_questions)}
+                "max_parallel_questions": int(max_parallel_questions),
+                "note": str(note or "")}
 
         async def work() -> dict:
             try:
@@ -318,33 +321,45 @@ class ProbeToolImpl:
                 "jobs": [self._view(j) for j in jobs]}
 
     async def list_runs(self, kind: str = "", bundle: str = "", config: str = "",
-                        limit: int = 20) -> dict:
+                        limit: int = 20, full: bool = False) -> dict:
         """The run ledger, newest first: every eval and regrade sweep this
         Probe has kept, each with its id, kind, config and bundle, question
-        hash, versions, duration and headline per store. Filters are exact;
-        kind is "eval" or "regrade". get_run for one run's full numbers,
-        compare_runs for two."""
+        hash, versions, duration, note, and its scores per store: hit rate,
+        MRR, nDCG, and where graded docket coverage, stale rate and the
+        empty-question pass rate, enough to say which run was good. Filters
+        are exact; kind is "eval" or "regrade". full=true gives every metric
+        of every store. get_run for one run's numbers, compare_runs for two."""
         params = {"limit": int(limit)}
         for k, v in (("kind", kind), ("bundle", bundle), ("config", config)):
             if v:
                 params[k] = v
-        return await self._route("GET", "/eval/runs", params=params)
+        got = await self._route("GET", "/eval/runs", params=params)
+        if full or not isinstance(got.get("runs"), list):
+            return got
+        return {**got, "runs": [_brief_run(r) for r in got["runs"]]}
 
-    async def get_run(self, run_id: str) -> dict:
-        """One run from the ledger: its record, its results per store (lean -
-        per-question detail stays on disk) and its per-tag table."""
+    async def get_run(self, run_id: str, detail: bool = False) -> dict:
+        """One run from the ledger: its record, each store's aggregate scores
+        and its per-tag table. detail=true adds the per-question arrays (a
+        number per question per metric, for every store): large on a big run.
+        The drill-down rows stay on disk either way."""
         try:
             rid = self._id(run_id)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
-        return await self._route("GET", f"/eval/runs/{rid}")
+        return await self._route("GET", f"/eval/runs/{rid}", params=None if detail else {"slim": "true"})
 
-    async def compare_runs(self, a: str, b: str) -> dict:
-        """Two runs side by side (a is the before, b the after): per-store
-        metric deltas, per-tag within-k deltas with the movers first, and
-        same_questions - if false, the two runs asked different questions and
-        their deltas describe different experiments."""
-        return await self._route("GET", "/eval/compare", params={"a": a, "b": b})
+    async def compare_runs(self, a: str, b: str, full: bool = False) -> dict:
+        """Two runs side by side (a is the before, b the after), as what
+        MOVED: every metric of every store both runs scored whose value
+        changed, largest first, and per tag the within-k shares that changed.
+        `unchanged` names the stores that scored the same on everything;
+        only_in_a / only_in_b name the stores one run had and the other did
+        not, which are not compared at all. same_questions - if false, the two
+        runs asked different questions and their deltas describe different
+        experiments. full=true gives every metric of every store."""
+        got = await self._route("GET", "/eval/compare", params={"a": a, "b": b})
+        return got if full or "stores" not in got else _brief_compare(got)
 
     async def regrade_plan(self) -> dict:
         """What run_regrade WOULD sweep against the active config, resolved by
@@ -441,6 +456,46 @@ class ProbeToolImpl:
 
 
 # ══ outcomes: what a finished job says, small; the ledger holds the rest ══════
+# What a run list shows per store: the scores that say whether a run was good.
+# Every other metric is one get_run away.
+_BRIEF_METRICS = ("hit_rate", "mrr", "ndcg", "docket_coverage", "stale_rate", "empty_pass_rate")
+
+
+def _brief_run(run: dict) -> dict:
+    """A ledger row for a list: its scores cut to the few that matter, rounded,
+    and without the list of store names the scores already carry."""
+    if not isinstance(run, dict):
+        return run
+    head = run.get("headline") if isinstance(run.get("headline"), dict) else {}
+    scores = {store: {m: round(float(v), 3) for m in _BRIEF_METRICS if isinstance((v := (ms or {}).get(m)), (int, float))}
+              for store, ms in head.items()}
+    return {**{k: v for k, v in run.items() if k not in ("headline", "stores")}, "scores": scores}
+
+
+def _brief_compare(c: dict) -> dict:
+    """A compare as what moved. The route's answer carries both runs' whole
+    headlines and every metric of every store, delta or no delta: several
+    hundred lines to say that nothing changed."""
+    def who(run: dict) -> dict:
+        return {k: run.get(k) for k in ("id", "kind", "started_at", "config_name", "bundle", "note",
+                                        "question_count", "question_hash", "probe_version", "versions")}
+    a, b = c.get("a") or {}, c.get("b") or {}
+    sa, sb = set(a.get("stores") or []), set(b.get("stores") or [])
+    r = lambda v: round(float(v), 4)                                                       # noqa: E731
+    moved: dict[str, dict] = {}
+    for store, metrics in (c.get("stores") or {}).items():
+        diff = {m: {"a": r(v["a"]), "b": r(v["b"]), "delta": r(v["delta"])}
+                for m, v in metrics.items() if abs(v.get("delta") or 0.0) > 1e-9}
+        if diff:
+            moved[store] = dict(sorted(diff.items(), key=lambda kv: -abs(kv[1]["delta"])))
+    tags = {store: {t: v for t, v in rows.items() if abs(v.get("delta") or 0.0) > 1e-9}
+            for store, rows in (c.get("by_tag") or {}).items()}
+    return {"a": who(a), "b": who(b), "same_questions": c.get("same_questions"),
+            "moved": moved, "unchanged": sorted(set(c.get("stores") or {}) - set(moved)),
+            "only_in_a": sorted(sa - sb), "only_in_b": sorted(sb - sa),
+            "by_tag_moved": {s: t for s, t in tags.items() if t}}
+
+
 def _summarize_eval(body: dict) -> dict:
     res = body.get("results") or {}
     stores = res.get("stores") or {}

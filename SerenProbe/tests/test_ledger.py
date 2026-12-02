@@ -177,3 +177,76 @@ def test_a_drill_down_row_carries_the_questions_tags():
 
     out = _question_detail(_Q(), hits=[], retrieved=[], relevant=set(), kind="loci", coverage=0.0, k=5)
     assert out["tags"] == ["short", "paraphrase"] and out["hit"] is False
+
+
+# ── results shaped the way an eval really shapes them ─────────────────────────
+# The scores sit in each store's `aggregate`, with a per-question array beside
+# them. The tests above keep their scores at the top of the snapshot, which is
+# how the ledger read real runs for weeks and kept only the empty-question
+# counts (found 1 Dec 2026): everything below uses the real shape.
+
+def _real(hit: float, mrr: float, *, corpus: bool = True) -> dict:
+    def store(kind, extra=None):
+        snap = {"aggregate": {"hit_rate": hit, "mrr": mrr, "ndcg": mrr, "count": 4, **(extra or {})},
+                "per_query": {"hit_rates": [hit] * 4, "mrrs": [mrr] * 4},
+                "q_detail": [{"query": "q", "tags": ["fact"], "within_k": True}],
+                "kind": kind, "question_count": 4, "k": 10, "flags": [],
+                "empty_count": 1, "empty_passes": 1, "empty_pass_rate": 1.0}
+        if kind == "corpus":
+            snap["surroundings"] = {"questions": 4, "rows": {"packet": 10.0}}
+        return snap
+    stores = {"loci-v": store("seren_loci")}
+    out = {"stores": stores, "question_count": 4, "k": 10}
+    if corpus:
+        stores["scc-v"] = store("corpus", {"docket_coverage": 0.75})
+        out["docket"] = {"columns": [{"name": "scc-v", "docket_coverage": 0.75,
+                                      "surroundings": {"questions": 4, "rows": {"packet": 10.0}}}],
+                         "deltas": [], "k": 10}
+    return out
+
+
+def test_the_headline_is_the_scores_and_the_counts_but_not_the_shape():
+    h = ledger.headline(_real(0.5, 0.4))
+    assert h["loci-v"] == {"hit_rate": 0.5, "mrr": 0.4, "ndcg": 0.4,
+                           "empty_count": 1.0, "empty_passes": 1.0, "empty_pass_rate": 1.0}
+    assert h["scc-v"]["docket_coverage"] == 0.75
+    assert not {"count", "k", "question_count"} & set(h["loci-v"]), "how many were asked is shape, not score"
+
+
+def test_a_real_run_lists_and_compares_by_its_scores(state_in_tmp):
+    a = ledger.record_run("eval", _real(0.5, 0.4), question_hash="q1")
+    b = ledger.record_run("eval", _real(0.75, 0.7), question_hash="q1")
+    listed = {r["id"]: r for r in ledger.list_runs()}
+    assert listed[a["id"]]["headline"]["loci-v"]["hit_rate"] == 0.5 and listed[b["id"]]["headline"]["scc-v"]["mrr"] == 0.7
+    c = ledger.compare_runs(ledger.load_run(a["id"]), ledger.load_run(b["id"]))
+    assert c["stores"]["loci-v"]["hit_rate"] == {"a": 0.5, "b": 0.75, "delta": 0.25}
+    assert c["stores"]["scc-v"]["mrr"]["delta"] == 0.3
+    assert {m["metric"] for m in c["moved"]} == {"hit_rate", "mrr", "ndcg"}, "the counts did not move and are not movers"
+
+
+def test_a_run_kept_with_a_headline_of_counts_only_is_read_again_from_its_results(state_in_tmp):
+    rec = ledger.record_run("eval", _real(0.5, 0.4), question_hash="q1")
+    path = next((state_in_tmp / "runs").glob(f"*-{rec['id']}.json"))
+    kept = json.loads(path.read_text(encoding="utf-8"))
+    kept["headline"] = {"loci-v": {"empty_count": 1.0, "empty_passes": 1.0, "empty_pass_rate": 1.0}}   # as it was written
+    path.write_text(json.dumps(kept), encoding="utf-8")
+    assert ledger.load_run(rec["id"])["headline"]["loci-v"]["hit_rate"] == 0.5
+    assert ledger.list_runs()[0]["headline"]["scc-v"]["docket_coverage"] == 0.75
+    # one that travelled without its results keeps the headline it came with
+    kept["results"] = None
+    kept["headline"] = {"loci-v": {"hit_rate": 0.9}}
+    path.write_text(json.dumps(kept), encoding="utf-8")
+    assert ledger.load_run(rec["id"])["headline"] == {"loci-v": {"hit_rate": 0.9}}
+
+
+def test_slim_is_the_aggregates_without_the_arrays_or_the_repeats():
+    full = _real(0.5, 0.4)
+    got = ledger.slim(full)
+    for name in ("loci-v", "scc-v"):
+        assert "per_query" not in got["stores"][name] and "q_detail" not in got["stores"][name]
+        assert got["stores"][name]["aggregate"]["hit_rate"] == 0.5 and got["stores"][name]["kind"]
+    assert got["stores"]["scc-v"]["surroundings"], "a corpus keeps its own surroundings"
+    assert "surroundings" not in got["docket"]["columns"][0] and got["docket"]["columns"][0]["docket_coverage"] == 0.75
+    assert "per_query" in full["stores"]["loci-v"] and "surroundings" in full["docket"]["columns"][0], "the original is untouched"
+    sweep = {"sweep": [{"k": 60, "coverage": 0.8}], "corpora": []}
+    assert ledger.slim(sweep) == sweep, "a regrade's tables are not an eval's stores"

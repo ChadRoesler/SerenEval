@@ -224,7 +224,8 @@ async def run_topology_eval(state, body: dict | None = None) -> dict:
                                 fingerprint=fp, seeded_at=ts.get("seeded_at", ""), question_hash=qh,
                                 config_name=ts.get("config_name"), bundle=ts.get("bundle"),
                                 config_edited=bool(ts.get("config_edited")),
-                                versions=pinned_versions(topo), started_at=started_at)
+                                versions=pinned_versions(topo), started_at=started_at,
+                                note=" ".join(str(body.get("note") or "").split())[:500])
         if rec:
             results = {**results, "run_id": rec["id"]}
             state.eval_results = results

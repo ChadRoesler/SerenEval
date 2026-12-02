@@ -68,6 +68,60 @@ def test_the_ledger_reads_through_the_routes(client):
     assert cmp.get("ok") is not False, cmp
 
 
+def _record_real(hit: float, note: str = "") -> str:
+    """A run shaped as an eval shapes it: scores in `aggregate`, an array per question beside them."""
+    snap = {"aggregate": {"hit_rate": hit, "mrr": hit, "ndcg": hit, "precision": 0.123456, "count": 3},
+            "per_query": {"hit_rates": [hit] * 3}, "kind": "seren_loci", "question_count": 3, "k": 10,
+            "empty_count": 1, "empty_passes": 1, "empty_pass_rate": 1.0}
+    rec = ledger.record_run("eval", {"stores": {"loci-v": snap}, "question_count": 3},
+                            project_name="probe-test", question_hash="qh", note=note)
+    return rec["id"]
+
+
+def test_the_run_list_says_which_run_was_good(client):
+    impl = _impl(client)
+    a = _record_real(2 / 3, note="bm25")
+    row = next(r for r in asyncio.run(impl.list_runs())["runs"] if r["id"] == a)
+    want = {"loci-v": {"hit_rate": 0.667, "mrr": 0.667, "ndcg": 0.667, "empty_pass_rate": 1.0}}
+    assert row["scores"] == want, "the few scores that matter, rounded"
+    assert "headline" not in row and "stores" not in row and row["note"] == "bm25"
+    full = next(r for r in asyncio.run(impl.list_runs(full=True))["runs"] if r["id"] == a)
+    assert full["headline"]["loci-v"]["precision"] == 0.123456 and full["stores"] == ["loci-v"]
+
+
+def test_one_run_is_its_aggregates_unless_the_detail_is_asked_for(client):
+    impl = _impl(client)
+    a = _record_real(0.5)
+    one = asyncio.run(impl.get_run(a))
+    assert one["results"]["stores"]["loci-v"]["aggregate"]["hit_rate"] == 0.5
+    assert "per_query" not in one["results"]["stores"]["loci-v"]
+    assert one["headline"]["loci-v"]["hit_rate"] == 0.5
+    assert "per_query" in asyncio.run(impl.get_run(a, detail=True))["results"]["stores"]["loci-v"]
+
+
+def test_two_real_runs_compare_as_what_moved(client):
+    impl = _impl(client)
+    a, b, same = _record_real(0.5, note="before"), _record_real(1.0, note="after"), _record_real(0.5)
+    cmp = asyncio.run(impl.compare_runs(a, b))
+    assert cmp["moved"] == {"loci-v": {m: {"a": 0.5, "b": 1.0, "delta": 0.5} for m in ("hit_rate", "mrr", "ndcg")}}, \
+        "the scores that changed, and none that did not"
+    assert cmp["unchanged"] == [] and cmp["same_questions"] is True
+    assert (cmp["a"]["note"], cmp["b"]["note"]) == ("before", "after") and "headline" not in cmp["a"]
+    nothing = asyncio.run(impl.compare_runs(a, same))
+    assert nothing["moved"] == {} and nothing["unchanged"] == ["loci-v"], "nothing moved is said in a line"
+    full = asyncio.run(impl.compare_runs(a, b, full=True))
+    assert full["stores"]["loci-v"]["precision"]["delta"] == 0.0 and "headline" in full["a"]
+
+
+def test_a_store_only_one_run_had_is_named_not_dropped(client):
+    impl = _impl(client)
+    snap = {"aggregate": {"hit_rate": 1.0, "mrr": 1.0}, "kind": "seren_loci", "question_count": 3, "k": 10}
+    a = ledger.record_run("eval", {"stores": {"loci-v": snap, "loci-old": snap}}, question_hash="qh")["id"]
+    b = ledger.record_run("eval", {"stores": {"loci-v": snap, "loci-new": snap}}, question_hash="qh")["id"]
+    cmp = asyncio.run(impl.compare_runs(a, b))
+    assert cmp["only_in_a"] == ["loci-old"] and cmp["only_in_b"] == ["loci-new"] and cmp["unchanged"] == ["loci-v"]
+
+
 def test_a_missing_run_is_the_routes_own_404(client):
     out = asyncio.run(_impl(client).get_run("nope"))
     assert out["ok"] is False and out["status"] == 404 and "nope" in str(out["error"])
@@ -147,8 +201,12 @@ def test_an_eval_job_finishes_into_the_ledger(client, monkeypatch):
     assert out["ok"] and out["job"]["state"] == "done", out
     run_id = out["job"]["outcome"]["run_id"]
     assert [r["id"] for r in ledger.list_runs()] == [run_id]
+    assert ledger.list_runs()[0]["note"] == "", "no note said, none kept"
     prog = asyncio.run(impl.probe_progress())
     assert prog["jobs"][0]["id"] == out["job"]["id"] and prog["jobs"][0]["state"] == "done"
+    noted = asyncio.run(impl.run_evaluation(wait_seconds=10, note="flat word score\n  against bm25"))
+    kept = ledger.load_run(noted["job"]["outcome"]["run_id"])
+    assert kept["note"] == "flat word score against bm25", "what the run is for, on one line"
 
 
 def test_a_job_returns_at_once_and_outlives_the_call(client, monkeypatch):
