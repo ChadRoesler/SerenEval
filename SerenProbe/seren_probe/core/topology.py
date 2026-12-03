@@ -194,6 +194,15 @@ class ResolvedStore:
     # rather than the old hardcoded floor: 0.0 that silently clobbered it.
     floor: float | None = None
     via_catchall: bool = False
+    # `HabitFloor:` on the Stores entry: how many spreads past this store's own usual
+    # best hit a row may sit before the Callosum SETS IT ASIDE (it follows the rows
+    # inside their habit and rides only if there is room). The Callosum reads it as
+    # the member's options.habit_floor. None means unspecified: nothing is written,
+    # and nothing is set aside, as the Callosum ships. The habit itself is learned
+    # from the questions the corpus is asked, about twenty of them, so the first
+    # eval on a fresh pod is mostly asked before any row can be set aside; score it
+    # a second time for the settled number.
+    habit_floor: float | None = None
 
 
 @dataclass
@@ -825,7 +834,7 @@ def compile_topology(probe_config: dict) -> CompiledTopology:
                                   f"fan already-seeded stores, they don't seed. Put Seed on the store's own node.")
                 else:
                     errors.append(f"Corpus {p.name!r}: Stores[{j}] needs a 'Store' name "
-                                  f"(and optional Weight / Floor).")
+                                  f"(and optional Weight / Floor / HabitFloor).")
                 continue
             sname = st["Store"]
             if sname in corpus_names:
@@ -847,9 +856,15 @@ def compile_topology(probe_config: dict) -> CompiledTopology:
                                           1.0, p.name, sname, errors)
             floor = _resolve_store_value(st, "Floor", prefix + "floor", merged_cfg,
                                          None, p.name, sname, errors)
+            habit = st.get("HabitFloor")
+            if habit is not None and (isinstance(habit, bool) or not isinstance(habit, (int, float)) or habit < 0):
+                errors.append(f"Corpus {p.name!r}: store {sname!r} HabitFloor must be a number of spreads, "
+                              f"0 or more (got {habit!r}).")
+                habit = None
             seen.add(sname)
             referenced.add(sname)
-            rc.stores.append(ResolvedStore(sname, kind, float(weight), floor=floor))
+            rc.stores.append(ResolvedStore(sname, kind, float(weight), floor=floor,
+                                           habit_floor=float(habit) if habit is not None else None))
         resolved_corpus.append(rc)
 
     auto_corpora = [c for c in corp_p if c.generated]
@@ -889,19 +904,24 @@ def compile_topology(probe_config: dict) -> CompiledTopology:
             f"CorpusRegrades declared under corpus {_nm!r}, which isn't a corpus in this "
             f"topology - those sets will never run. Declared corpora: {sorted(_corpus_real)}.")
 
-    # ── landmine lint: identical (store,weight) sets across corpora ─
-    sig_map: dict[frozenset, list[str]] = {}
+    # ── landmine lint: corpora that are the same corpus under two names ─
+    # The same stores at the same weights and floors, booting at the same Config.
+    # Two corpora over one store set that differ by a Config knob are the POINT of
+    # a knob comparison, and were called duplicates until Config joined this (3 Dec
+    # 2026).
+    sig_map: dict[tuple, list[str]] = {}
     for c in resolved_corpus:
         if not c.stores:
             warnings.append(f"corpus {c.name!r} has no stores - it'll fan nothing.")
             continue
-        sig = frozenset((s.name, s.weight) for s in c.stores)
+        sig = (frozenset((s.name, s.weight, s.floor, s.habit_floor) for s in c.stores),
+               tuple(sorted((k, repr(v)) for k, v in (getattr(c, "config", None) or {}).items())))
         sig_map.setdefault(sig, []).append(c.name)
     for sig, names in sig_map.items():
         if len(names) > 1:
-            warnings.append(f"corpora {names} fan the IDENTICAL store set - you'd be evaluating one "
-                            f"topology under {len(names)} names and trusting the delta. Vary a store or "
-                            f"weight, or drop the dupes.")
+            warnings.append(f"corpora {names} fan the IDENTICAL store set at the same weights and the same "
+                            f"Config - you'd be evaluating one topology under {len(names)} names and trusting "
+                            f"the delta. Vary a store, a weight or a Config knob, or drop the dupes.")
 
     # ── negative-test lint ─────────────────────────────────────────
     for n in loci + memory:

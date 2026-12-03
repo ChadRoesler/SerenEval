@@ -302,6 +302,8 @@ def _corpus_yaml(c: ResolvedCorpus, port_of: dict[str, int]) -> dict:
                        "url": _svc_dns(s.name, port_of[s.name]), "weight": s.weight}
         if s.floor is not None:          # None == unspecified -> omit -> SCC's own default
             entry["floor"] = s.floor
+        if s.habit_floor is not None:    # the member's HabitFloor, where the Callosum reads it
+            entry["options"] = {"habit_floor": s.habit_floor}
         stores.append(entry)
     federation["stores"] = stores
     return {"server": {"host": IN_CONTAINER_HOST, "port": c.port}, "federation": federation}

@@ -539,6 +539,26 @@ async def activate_probe_config(request: Request, text: str, *, source: dict | N
             running.questions_ref = topo.questions_ref
             running.default_loci_seed = topo.default_loci_seed
             running.default_memory_seed = topo.default_memory_seed
+            # WHERE THE CONFIG CAME FROM RIDES TOO. The refs above are file names, and
+            # a file name means a file under the bundle the config came out of. A swap
+            # to another bundle (or a newer pack of the same one) kept the old bundle's
+            # folder as that base and the old bundle's name on the pod, so the eval read
+            # the OLD pack's question file under the name the new config has for it and
+            # the ledger filed the run under the old bundle (3 Dec 2026: a repacked set
+            # with twice the questions scored the first pack's 48, and nothing said so).
+            # The pod's saved identity takes the new text as well, or a restart and an
+            # adopt would go back to the config the pod was started on.
+            running.base_dir = topo.base_dir
+            _src_of = source or {}
+            request.app.state.topology_state.update({
+                "bundle": _src_of.get("bundle"), "config_name": _src_of.get("config_name"),
+                "base_dir": _src_of.get("base_dir"), "config_edited": bool(_src_of.get("edited"))})
+            try:
+                from ..runtime.docker_env import load_topology_state, save_topology_state
+                save_topology_state({**(load_topology_state() or {}), **request.app.state.topology_state,
+                                     "probe_config_text": text})
+            except Exception as exc:      # noqa: BLE001 - the swap stands; only what a restart remembers is lost
+                logger.warning("could not keep the swapped config with the pod's saved state: %s", exc)
             # PER-CORPUS AND PER-NODE FIELDS TOO. The line above swaps only the
             # TOP-LEVEL CorpusRegrades -- but per-corpus sets live on each
             # ResolvedCorpus.regrades, and per-node Seed/Questions on the node
@@ -550,6 +570,7 @@ async def activate_probe_config(request: Request, text: str, *, source: dict | N
             # these fields precisely so they can swap -- excluding them from the
             # signature and then not swapping them was the worst of both.
             _own = 0
+            _unset: list[str] = []          # knobs a corpus's new Config no longer names
             _new_c = {c.name: c for c in topo.corpus}
             for _rc in running.corpus:
                 _src = _new_c.get(_rc.name)
@@ -562,7 +583,22 @@ async def activate_probe_config(request: Request, text: str, *, source: dict | N
                 # the corpus kept booting knobs. Caught by a regrade whose `current`
                 # row read n_results=10 against a Config that declared 30 -- the
                 # sweep was measuring a config nobody had chosen.
+                _was = set(getattr(_rc, "config", None) or {})
                 _rc.config = getattr(_src, "config", {}) or {}
+                # /configure is CUMULATIVE: a knob the new Config stopped naming keeps
+                # the value the container was last given. A swap cannot un-set it (only
+                # the container knows its own default), so it is said.
+                _gone = sorted(_was - set(_rc.config))
+                if _gone:
+                    _unset.append(f"{_rc.name}: {', '.join(_gone)}")
+                # Each member's own Weight / Floor / HabitFloor as well: a value set on
+                # the Stores entry lives on the store, not in Config, and stayed at what
+                # the pod was started with.
+                _new_s = {s.name: s for s in _src.stores}
+                for _s in _rc.stores:
+                    _n = _new_s.get(_s.name)
+                    if _n is not None:
+                        _s.weight, _s.floor, _s.habit_floor = _n.weight, _n.floor, _n.habit_floor
                 if _src.regrades:
                     _own += 1
             _new_n = {n.name: n for n in list(topo.loci) + list(topo.memory)}
@@ -603,7 +639,7 @@ async def activate_probe_config(request: Request, text: str, *, source: dict | N
             allow_targets(_urls.values())
             for _rc in running.corpus:
                 _knobs = getattr(_rc, "config", None) or {}
-                if not _knobs:
+                if not _knobs and not _rc.stores:
                     continue
                 _url = _urls.get(_rc.name)
                 if not _url:
@@ -615,7 +651,7 @@ async def activate_probe_config(request: Request, text: str, *, source: dict | N
                     # the emitter and the sweep do, so hot-swap == boot == sweep. Keeping the
                     # POST there is also why routes/docker.py no longer imports httpx.
                     store_kinds = {s.name: s.kind for s in _rc.stores}
-                    push_config(_url, _knobs, store_kinds)
+                    push_config(_url, _knobs, store_kinds, stores=_rc.stores)
                     _cfg_applied += 1
                 except Exception as exc:      # noqa: BLE001 - report, never fail the swap
                     _cfg_failed.append(f"{_rc.name} ({type(exc).__name__})")
@@ -626,6 +662,10 @@ async def activate_probe_config(request: Request, text: str, *, source: dict | N
                 # LOUD. A Config that silently failed to apply is the exact bug this
                 # block exists to fix, and swallowing the failure would recreate it.
                 _cfg_note += f" -- Config FAILED on {', '.join(_cfg_failed)}"
+            if _unset:
+                _cfg_note += (f" -- NOT UN-SET ({'; '.join(_unset)}): the new Config no longer names it, and "
+                              f"the running container keeps the last value it was given. Name the value you "
+                              f"want, or Stop and Start for the container's own default")
             hot = (f"hot-swapped into the RUNNING topology - {combos} top-level regrade "
                    f"set(s) + per-corpus sets on {_own} corpus(es){_cfg_note}, no restart, "
                    f"no reseed. Hit Regrades to roll them.")

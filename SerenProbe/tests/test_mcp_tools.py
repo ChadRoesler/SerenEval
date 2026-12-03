@@ -294,3 +294,54 @@ def test_every_tool_is_registered_with_its_docstring():
     register_tools(_FakeMCP(), ProbeToolImpl(object()))
     assert set(seen) == set(TOOL_NAMES)
     assert all((fn.__doc__ or "").strip() for fn in seen.values()), "the docstring is what a model reads"
+
+
+# ══ a pod a restart left behind ═══════════════════════════════════════════
+
+_LEFT_CONFIG = """ProbeConfig:
+  StartingPort: 7520
+  Loci: {LociCount: 1, LociConfigs: [{Name: L, Port: 7521}]}
+  Memory: {MemoryCount: 1, MemoryConfigs: [{Name: M, Port: 7525}]}
+  Corpus: {CorpusCount: 1, CorpusConfigs: [{Name: C, Port: 7527, Stores: [{Store: L}, {Store: M}]}]}
+"""
+
+
+def test_status_names_a_pod_a_restart_left_running_and_adopt_takes_it_back(client, monkeypatch):
+    from seren_probe.runtime import docker_env
+    impl = _impl(client)
+    assert "left_running" not in asyncio.run(impl.probe_status())["topology"], "nothing was left"
+    nothing = asyncio.run(impl.adopt_topology())
+    assert nothing["ok"] is False and nothing["status"] == 404
+
+    left = {"project_name": "probe-test", "work_dir": "/nowhere", "seeded": True, "probe_config_text": _LEFT_CONFIG,
+            "url_of": {"L": "http://127.0.0.1:7521", "M": "http://127.0.0.1:7525", "C": "http://127.0.0.1:7527"},
+            "loci": ["L"], "memory": ["M"], "corpus": ["C"],
+            "services": [], "running_count": 3, "service_total": 3}
+    monkeypatch.setattr(docker_env, "adoptable_topology", lambda: dict(left))
+
+    seen = asyncio.run(impl.probe_status())["topology"]
+    assert seen["managed"] is False, "it is not this Probe's yet"
+    assert seen["left_running"]["project_name"] == "probe-test" and seen["left_running"]["seeded"] is True
+    assert seen["left_running"]["running_count"] == 3 and "adopt_topology" in seen["left_running"]["say"]
+
+    took = asyncio.run(impl.adopt_topology())
+    assert took["ok"] is True and took["adopted"] == "probe-test" and took["seeded"] is True
+    ts = client.app.state.topology_state
+    assert ts["adopted"] is True and ts["seeded"] is True and client.app.state.compiled_topology is not None
+    again = asyncio.run(impl.adopt_topology())
+    assert again["ok"] is False and "already attached" in again["error"]
+
+
+def test_an_activation_counts_the_lints_notes_by_kind():
+    said = "paraphrase - the query shares no words with its answer by design"
+    many = [f"[L] questions[{i}] (loci) 'what is thing {i}': {said}" for i in range(14)]
+    few = [f"[C] questions[{i}] (corpus) \"it's: thing {i}\": {said}" for i in range(3)]
+    plain = "live-import node(s) ['L'] were SKIPPED by the lint"
+    got = tool_mod._brief_activation({"ok": True, "lint": {"ok": True, "notes": many + few + [plain]}})
+    assert got["lint"]["notes_counted"] == 18
+    assert got["lint"]["notes"] == [
+        f"[L] 14 loci questions (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ...): {said}", *few, plain], \
+        "four or more become a line; fewer stand as they were written; a note about no question is untouched"
+    short = {"ok": True, "lint": {"ok": True, "notes": many[:5]}}
+    assert tool_mod._brief_activation(short) is short, "a short list is not worth counting"
+    assert tool_mod._brief_activation({"ok": False, "error": "x"}) == {"ok": False, "error": "x"}

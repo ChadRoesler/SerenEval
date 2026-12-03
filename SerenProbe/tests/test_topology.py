@@ -199,3 +199,58 @@ def test_load_real_probeconfig_yml_end_to_end():
     # the vector Loci carry the flag; the auto-gen one does not
     assert any("vector" in n.flags for n in t.loci)
     assert any(n.generated and not n.flags for n in t.loci)
+
+
+# ── a member's HabitFloor, and what makes two corpora the same corpus ─────────
+def _two_corpora(second: dict) -> dict:
+    return _wrap({
+        "Loci":   {"LociCount": 1, "LociConfigs": [{"Name": "L", "Port": 7421}]},
+        "Memory": {"MemoryCount": 1, "MemoryConfigs": [{"Name": "M", "Port": 7425}]},
+        "Corpus": {"CorpusCount": 2, "CorpusConfigs": [
+            {"Name": "c1", "Port": 7440, "Stores": [{"Store": "L"}, {"Store": "M"}]},
+            {"Name": "c2", "Port": 7441, **second}]},
+    })
+
+
+def test_corpora_that_differ_by_a_knob_are_a_comparison_not_duplicates():
+    same = [{"Store": "L"}, {"Store": "M"}]
+    by_config = compile_topology(_two_corpora({"Stores": same, "Config": {"name_budget": 2}}))
+    assert not any("IDENTICAL store set" in w for w in by_config.warnings), "one store set at two Configs is the point"
+    by_habit = compile_topology(_two_corpora({"Stores": [{"Store": "L", "HabitFloor": 1.0}, {"Store": "M"}]}))
+    assert not any("IDENTICAL store set" in w for w in by_habit.warnings)
+    both_set = compile_topology(_wrap({
+        "Loci":   {"LociCount": 1, "LociConfigs": [{"Name": "L", "Port": 7421}]},
+        "Memory": {"MemoryCount": 1, "MemoryConfigs": [{"Name": "M", "Port": 7425}]},
+        "Corpus": {"CorpusCount": 2, "CorpusConfigs": [
+            {"Name": "c1", "Port": 7440, "Stores": same, "Config": {"name_budget": 2}},
+            {"Name": "c2", "Port": 7441, "Stores": same, "Config": {"name_budget": 2}}]},
+    }))
+    assert any("IDENTICAL store set" in w for w in both_set.warnings), "the same Config twice is still one corpus twice"
+
+
+def test_a_members_habit_floor_is_written_where_the_callosum_reads_it(tmp_path):
+    from seren_probe.core.topology_emit import _corpus_yaml
+    t = compile_topology(_two_corpora({"Stores": [{"Store": "L", "HabitFloor": 1.0}, {"Store": "M"}]}))
+    plain, set_aside = t.corpus
+    assert [s.habit_floor for s in plain.stores] == [None, None]
+    assert [s.habit_floor for s in set_aside.stores] == [1.0, None]
+    ports = {"L": 7421, "M": 7425}
+    assert all("options" not in s for s in _corpus_yaml(plain, ports)["federation"]["stores"]), \
+        "nothing said, nothing written: the Callosum sets nothing aside, as it ships"
+    written = _corpus_yaml(set_aside, ports)
+    by_name = {s["name"]: s for s in written["federation"]["stores"]}
+    assert by_name["L"]["options"] == {"habit_floor": 1.0} and "options" not in by_name["M"]
+
+    # and the Callosum that is installed here reads that file the same way
+    scc_config = pytest.importorskip("seren_corpus_callosum.config")
+    path = tmp_path / "seren-corpus-callosum.yaml"
+    path.write_text(yaml.safe_dump(written), encoding="utf-8")
+    read = {s.name: s for s in scc_config.load_config(str(path)).federation.stores}
+    assert (read["L"].options or {}).get("habit_floor") == 1.0 and not (read["M"].options or {}).get("habit_floor")
+
+
+@pytest.mark.parametrize("bad", [-1, "wide", True])
+def test_a_habit_floor_that_is_not_a_number_of_spreads_is_refused(bad):
+    with pytest.raises(TopologyError) as e:
+        compile_topology(_two_corpora({"Stores": [{"Store": "L", "HabitFloor": bad}, {"Store": "M"}]}))
+    assert any("HabitFloor" in err for err in e.value.errors)

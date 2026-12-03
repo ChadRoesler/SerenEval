@@ -192,15 +192,38 @@ def full_config_body(combo: dict, store_kinds: dict[str, str], baseline: dict) -
     return body
 
 
-def push_config(url: str, config: dict, store_kinds: dict[str, str]) -> None:
+def push_config(url: str, config: dict, store_kinds: dict[str, str], stores=None) -> None:
     """Push a corpus's resolved Config to a RUNNING SCC via /configure, resolving
     per-store knobs BY KIND exactly as the emitter and the sweep do (loci_* -> every
     loci member, mem_* -> every memory member) - so a hot-swap can't disagree with what
     a fresh boot would write. Routes through _post -> write_guard, so the CALLER must
     have armed the allowlist (allow_targets) with the running topology first. Raises on
     a non-2xx; the caller reports per-corpus. This is the config-upload hot-swap's door
-    into the live layer, so routes/docker.py never imports httpx itself."""
-    _post(url, "/configure", configure_payload(config, store_kinds))
+    into the live layer, so routes/docker.py never imports httpx itself.
+
+    `stores` is the corpus's resolved members (topology.ResolvedStore). Each one's
+    Weight, Floor and HabitFloor are pushed as the emitter writes them at boot: the
+    weight always, a floor or a habit floor only when one was said. They are the
+    ladder's last word (a value on the Stores entry over the corpus's kind
+    shorthand), so they are laid over whatever the Config's shorthand produced."""
+    _post(url, "/configure", config_body(config, store_kinds, stores))
+
+
+def config_body(config: dict, store_kinds: dict[str, str], stores=None) -> dict:
+    """The /configure body push_config sends: the Config's knobs, then each
+    resolved member's own values over them."""
+    body = configure_payload(config, store_kinds)
+    if stores:
+        by_name = {s["name"]: dict(s) for s in body.get("stores", [])}
+        for s in stores:
+            entry = by_name.setdefault(s.name, {"name": s.name})
+            entry["weight"] = s.weight
+            if s.floor is not None:
+                entry["floor"] = s.floor
+            if getattr(s, "habit_floor", None) is not None:
+                entry["habit_floor"] = s.habit_floor
+        body["stores"] = list(by_name.values())
+    return body
 
 
 def grade_corpus(hits: list, expected_content: list, k: int):

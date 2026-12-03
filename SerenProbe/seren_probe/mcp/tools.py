@@ -20,6 +20,7 @@ Tool roster:
 
     ACT
     activate_config     - make one of a bundle's configs the active ProbeConfig
+    adopt_topology      - take back a pod a restarted Probe left running, as it is
     start_topology      - JOB: compose up the active config, health-gated
     run_evaluation      - JOB: seed (first time) and score the running pod
     run_capture         - JOB: one read-only /search pass per corpus, frozen
@@ -68,6 +69,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
@@ -292,6 +294,18 @@ class ProbeToolImpl:
         active and which bundle it came from, the MCP job running now (if
         any), and whether anything else is mid-flight on the progress board."""
         docker = await self._route("GET", "/docker/status")
+        if isinstance(docker, dict) and not docker.get("managed"):
+            # A restart empties this Probe's memory of its pod, not Docker. "Nothing
+            # exists" was the whole answer here while four containers held a seeded
+            # copy of a store (3 Dec 2026); the next step from there is a rebuild and
+            # a reseed nobody needed.
+            left = await self._route("GET", "/docker/adoptable")
+            if isinstance(left, dict) and left.get("adoptable"):
+                docker = {**docker, "left_running": {
+                    **{k: left.get(k) for k in ("project_name", "running_count", "service_total", "seeded",
+                                                "has_config", "loci", "memory", "corpus")},
+                    "say": ("a pod this Probe started before it was restarted is still up. adopt_topology "
+                            "takes it back as it is: no rebuild, no reseed.")}}
         src = getattr(self.app_state, "probe_config_source", None) or {}
         has_text = bool(getattr(self.app_state, "probe_config_text", None))
         from ..runtime import progress
@@ -381,17 +395,33 @@ class ProbeToolImpl:
         return await self._route("GET", "/bundles")
 
     # ══ acts ═══════════════════════════════════════════════════════════════
-    async def activate_config(self, bundle_id: str, config: str = "") -> dict:
+    async def activate_config(self, bundle_id: str, config: str = "", full: bool = False) -> dict:
         """Make one of a bundle's configs the active ProbeConfig (config may be
         left out when the bundle holds exactly one). The choice survives a
-        Probe restart. Does not touch a pod that is already running: stop it
-        and start_topology to run on the new config."""
+        Probe restart. A running pod with the SAME stores and wiring takes the
+        new config at once: its questions, seeds and regrade sets, and each
+        corpus's Config pushed to its container (`hot_swap` in the answer says
+        what was done; no restart, no reseed). A pod whose structure differs is
+        left alone, and `hot_swap` says to stop it and start_topology. The
+        lint's notes come back counted by kind; full=true gives every line."""
         try:
             bid = self._id(bundle_id)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         body = {"config": config} if config else {}
-        return await self._route("POST", f"/bundles/{bid}/activate", json=body)
+        got = await self._route("POST", f"/bundles/{bid}/activate", json=body)
+        return got if full else _brief_activation(got)
+
+    async def adopt_topology(self) -> dict:
+        """Take back a pod that outlived a Probe restart (probe_status shows it
+        as left_running). No build and no reseed: the containers already hold
+        their data, and the config the pod was last given is compiled again,
+        so its questions and knobs are live. Refuses when a pod is already
+        attached, when nothing is up, or when the pod's config was never
+        saved. Starts nothing and stops nothing."""
+        if getattr(self.app_state, "topology_state", None):
+            return {"ok": False, "error": "a topology is already attached to this Probe; nothing to adopt"}
+        return await self._route("POST", "/docker/adopt", json={})
 
     async def start_topology(self, build: bool = True, wait_seconds: int = 0) -> dict:
         """Stand up the active ProbeConfig's whole topology with docker compose
@@ -472,6 +502,46 @@ def _brief_run(run: dict) -> dict:
     return {**{k: v for k, v in run.items() if k not in ("headline", "stores")}, "scores": scores}
 
 
+_NOTE_ABOUT_A_QUESTION = re.compile(r"^(\[[^\]]+\]) questions\[(\d+)\] \((\w+)\) (.*)$", re.S)
+
+
+def _brief_activation(got: dict) -> dict:
+    """An activation with the lint's notes counted by kind. The lint writes one
+    note per question per store it is asked of, and a paraphrase set brings the
+    same sentence seventy times: several thousand tokens to say "36 questions
+    are paraphrases". A note said about four questions or more becomes one line
+    naming who it was said to, how many, and which questions; the rest stand."""
+    lint = got.get("lint") if isinstance(got, dict) else None
+    notes = lint.get("notes") if isinstance(lint, dict) else None
+    if not isinstance(notes, list) or len(notes) < 8:
+        return got
+    groups: dict[tuple, list[tuple[str, str]]] = {}      # (said to, asks, what was said) -> [(question number, the note)]
+    order: list = []
+    for note in notes:
+        m = _NOTE_ABOUT_A_QUESTION.match(note) if isinstance(note, str) else None
+        cut = max(m.group(4).rfind("': "), m.group(4).rfind('": ')) if m else -1
+        if cut < 0:
+            order.append(note)
+            continue
+        key = (m.group(1), m.group(3), m.group(4)[cut + 3:])
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append((m.group(2), note))
+    out: list = []
+    for item in order:
+        if not isinstance(item, tuple):
+            out.append(item)
+        elif len(groups[item]) < 4:
+            out.extend(note for _num, note in groups[item])
+        else:
+            who, asks, said = item
+            nums = [num for num, _note in groups[item]]
+            out.append(f"{who} {len(nums)} {asks} questions ({', '.join(nums[:12])}"
+                       f"{', ...' if len(nums) > 12 else ''}): {said}")
+    return {**got, "lint": {**lint, "notes": out, "notes_counted": len(notes)}}
+
+
 def _brief_compare(c: dict) -> dict:
     """A compare as what moved. The route's answer carries both runs' whole
     headlines and every metric of every store, delta or no delta: several
@@ -535,7 +605,7 @@ def _summarize_start(body: dict) -> dict:
 TOOL_NAMES = (
     "probe_status", "probe_progress", "list_runs", "get_run", "compare_runs",
     "regrade_plan", "capture_status", "list_bundles", "get_eval_results", "get_store_config",
-    "activate_config", "start_topology", "run_evaluation", "run_capture", "run_regrade",
+    "activate_config", "adopt_topology", "start_topology", "run_evaluation", "run_capture", "run_regrade",
     "stop_topology",
 )
 

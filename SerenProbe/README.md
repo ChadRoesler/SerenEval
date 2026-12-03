@@ -227,6 +227,19 @@ Corpus:
 
 The boot config the container mounts **and** the live `/configure` a regrade sweep pushes are resolved through the *same* ladder, so what you sweep and what you boot can't disagree — a value you swept and liked pastes straight into `Config` as the new baseline.
 
+A `Stores` entry takes one more value, `HabitFloor:`, which has no shorthand and no sweep yet. The Callosum learns each store's *habit* (how close its best hit usually comes) from the questions it is asked, and a store with a habit floor **sets aside** any row sitting more than that many spreads past its usual best: the row follows the others and rides only if the packet has room. It is written to the member's `options.habit_floor`, and left out when you don't say it.
+
+```yaml
+      Stores:
+        - Store: sharp-loci
+          HabitFloor: 1.0              # rows more than one spread past this store's usual best are set aside
+        - Store: some-mem
+```
+
+Two things to know before you read a column that uses it. The habit is learned from about twenty questions, so on a fresh pod most of the first eval is asked before any row can be set aside: **score the pod a second time** and read that run. And the habit is learned from *these* questions, which is not the habit the same stores would have under a person's real asking.
+
+**Changing a config under a running pod.** Activating a config whose stores, ports, flags, wiring and pins match the pod's is a hot swap: no restart, no reseed. The pod takes the new config's questions, seeds and regrade sets, read from the bundle the *new* config came out of; each corpus's `Config` and each member's `Weight` / `Floor` / `HabitFloor` are pushed to its container; and the pod's saved state takes the new config, so a restarted Probe that adopts the pod comes back to it. One thing a swap cannot do is un-set a knob: `/configure` is cumulative, so a knob the new `Config` no longer names keeps the last value the container was given, and the swap's answer says which. Name the value you want (`name_budget: 0`), or stop and start the pod for the container's own default.
+
 ---
 
 ## Which build of each store: `Versions:` and a node's own `Version:`
