@@ -113,6 +113,22 @@ async def get_run(request: Request, run_id: str, slim: bool = False):
     return {**rec, "results": ledger.slim(results) if slim else _lean(results)}
 
 
+@router.get("/runs/{run_id}/detail/{store}")
+async def get_run_detail(request: Request, run_id: str, store: str):
+    """Per-question drill-down for one store of a KEPT run: what /eval/detail
+    answers for the latest eval, read from the run's own file. A run keeps every
+    question's rank and the docket that came back; until this route only the
+    latest eval's could be opened, so a run in the ledger showed its scores and
+    never which questions made them (2 Dec 2026)."""
+    from ..runtime import ledger
+    rec = ledger.load_run(run_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"no run {run_id!r}")
+    results = rec.get("results") if isinstance(rec.get("results"), dict) else {}
+    out = _store_detail(results.get("stores") or {}, store, "this run did not score it")
+    return {**out, "run_id": rec.get("id"), "run_started_at": rec.get("started_at")}
+
+
 @router.delete("/runs/{run_id}")
 async def delete_run(request: Request, run_id: str):
     from ..runtime import ledger
@@ -218,12 +234,17 @@ async def get_eval_detail(store: str, request: Request):
         # the side effect (it returns the LEAN copy, which is not what we need here).
         await get_eval_results(request)
         results = request.app.state.eval_results
-    stores = (results or {}).get("stores") or {}
+    return _store_detail((results or {}).get("stores") or {}, store, "run an eval first")
+
+
+def _store_detail(stores: dict, store: str, if_absent: str) -> dict:
+    """One store's drill-down out of a results object: the latest eval's, or a
+    kept run's. The same answer either way, so the viewer's modal opens both."""
     snap = stores.get(store)
-    if snap is None:
+    if not isinstance(snap, dict):
         raise HTTPException(
             status_code=404,
-            detail=(f"no eval results for store {store!r} - run an eval first, or the "
+            detail=(f"no eval results for store {store!r} - {if_absent}, or the "
                     f"store name is stale (declared: {sorted(stores)[:20]})."))
     detail = snap.get("q_detail")
     if detail is None:

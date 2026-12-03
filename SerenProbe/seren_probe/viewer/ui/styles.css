@@ -1138,6 +1138,17 @@ tr.neg-leaked td:first-child {
         color: var(--accent-2);
         border-bottom-color: var(--accent-2);
     }
+    /* In a table HEADER (a kept run's stores, on the Runs tab) the dotted line is
+     * lost against the header's own rule and the muted capitals read as a plain
+     * label: say it is a link. */
+    th .sname-link {
+        color: var(--accent-2);
+        border-bottom: 1px dotted var(--accent-2);
+    }
+        th .sname-link:hover {
+            color: var(--text);
+            border-bottom-style: solid;
+        }
 
 .qd-modal {
     position: fixed;
@@ -1384,6 +1395,19 @@ tr.neg-leaked td:first-child {
 /* ── Runs (the ledger) and bundles, 21 Oct 2026 ───────────────────── */
 .runs-table td, .compare-table td, .bundle-table td { vertical-align: top; }
 .runs-table tr.picked td { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+/* A run's numbers, open under its own row; a compare, open under the toolbar. */
+.runs-table tr.run-open td { border-bottom-color: transparent; }
+.runs-table tr.run-open .run-link { font-weight: 700; }
+.runs-table tr.run-detail-row > td { padding: 4px 14px 16px; background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.runs-table tr.run-detail-row > td .store-table { margin-top: 6px; }
+/* The list's own column widths and its break-anywhere are for the LIST: without
+ * these a run's table, sitting inside a cell of it, takes them too and its metric
+ * names break mid-word in a 56px column. */
+.runs-table .run-detail-row .store-table { table-layout: auto; }
+    .runs-table .run-detail-row .store-table th,
+    .runs-table .run-detail-row .store-table td { width: auto; overflow-wrap: normal; }
+    .runs-table .run-detail-row .store-table td:first-child { white-space: nowrap; }
+#compare-body:not(:empty) { padding: 4px 14px 14px; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
 .runs-table .pick { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; cursor: pointer; }
 .run-link { color: var(--accent); text-decoration: none; }
 .run-link:hover { text-decoration: underline; }

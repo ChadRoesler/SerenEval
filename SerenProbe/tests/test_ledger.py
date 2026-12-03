@@ -250,3 +250,22 @@ def test_slim_is_the_aggregates_without_the_arrays_or_the_repeats():
     assert "per_query" in full["stores"]["loci-v"] and "surroundings" in full["docket"]["columns"][0], "the original is untouched"
     sweep = {"sweep": [{"k": 60, "coverage": 0.8}], "corpora": []}
     assert ledger.slim(sweep) == sweep, "a regrade's tables are not an eval's stores"
+
+
+def test_a_kept_run_opens_its_questions_store_by_store(client, state_in_tmp):
+    """The Runs tab showed a run's scores and never which questions made them:
+    the drill-down existed for the latest eval only (2 Dec 2026)."""
+    old = ledger.record_run("eval", _real(0.5, 0.4), question_hash="q1")
+    new = ledger.record_run("eval", _real(1.0, 1.0), question_hash="q1")       # a later run does not hide the earlier one's
+    got = client.get(f"/eval/runs/{old['id']}/detail/loci-v")
+    assert got.status_code == 200, got.text
+    body = got.json()
+    assert body["run_id"] == old["id"] and body["store"] == "loci-v" and body["kind"] == "seren_loci"
+    assert body["aggregate"]["hit_rate"] == 0.5 and body["k"] == 10
+    assert [q["query"] for q in body["questions"]] == ["q"] and body["questions"][0]["tags"] == ["fact"]
+    assert client.get(f"/eval/runs/{new['id']}/detail/loci-v").json()["aggregate"]["hit_rate"] == 1.0
+    missing = client.get(f"/eval/runs/{old['id']}/detail/loci-nope")
+    assert missing.status_code == 404 and "this run did not score it" in missing.text and "loci-v" in missing.text
+    assert client.get("/eval/runs/nope/detail/loci-v").status_code == 404
+    bare = ledger.record_run("eval", {"stores": {"L": {"aggregate": {"hit_rate": 1.0}, "kind": "seren_loci"}}})
+    assert client.get(f"/eval/runs/{bare['id']}/detail/L").status_code == 409, "scored, but its questions were not kept"

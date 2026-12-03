@@ -130,10 +130,13 @@
       every <b>Evaluate</b> and <b>Regrades</b> this Probe has kept, with the fingerprint, seed
       time, question hash and version pins that make it comparable. Check two runs over the same
       questions and <b>Compare</b> shows what moved, per store and per question tag. Click a
-      run's time for its numbers.
+      run's time for its numbers, which open under its row.
     </div>
-    <div id="runs-body" class="loading">loading&hellip;</div>
+    <!-- A compare opens HERE, under the button that asked for it, and a run's numbers
+         open under its own row (scripts.js). Both were one panel below the whole list:
+         with sixty runs kept that is nine screens under the click. -->
     <div id="compare-body"></div>
+    <div id="runs-body" class="loading">loading&hellip;</div>
   </div>
 </section>
 

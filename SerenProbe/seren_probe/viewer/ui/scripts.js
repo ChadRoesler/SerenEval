@@ -524,12 +524,14 @@ function _qdRenderFilters() {
   el.innerHTML = h;
 }
 
-async function openStoreDetail(store) {
+// With a runId it opens that KEPT run's questions (GET /eval/runs/<id>/detail/<store>):
+// the Runs tab showed a run's scores and never which questions made them.
+async function openStoreDetail(store, runId) {
   const modal = document.getElementById('qd-modal');
   if (!modal) return;
-  _qd = { store, kind: '', agg: {}, k: 10, qcount: 0, error: null,
+  _qd = { store, run: runId || '', kind: '', agg: {}, k: 10, qcount: 0, error: null,
           questions: [], filter: 'all', search: '' };
-  document.getElementById('qd-title').textContent = store;
+  document.getElementById('qd-title').textContent = runId ? `${store} · run ${runId}` : store;
   document.getElementById('qd-sub').textContent = 'loading…';
   document.getElementById('qd-filters').innerHTML = '';
   document.getElementById('qd-list').innerHTML = '<div class="loading">loading…</div>';
@@ -539,7 +541,9 @@ async function openStoreDetail(store) {
     // authFetch (not api): api() throws on non-2xx and eats the body, and a 409
     // "scored before detail existed" / 404 "stale store name" IS the message we
     // want to show, not a generic failure.
-    const resp = await authFetch(`/eval/detail/${encodeURIComponent(store)}`);
+    const resp = await authFetch(runId
+      ? `/eval/runs/${encodeURIComponent(runId)}/detail/${encodeURIComponent(store)}`
+      : `/eval/detail/${encodeURIComponent(store)}`);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       let msg = (data && (data.detail || data.error)) || `HTTP ${resp.status}`;
@@ -582,7 +586,7 @@ function closeQd() {
 function qdCopyMarkdown(btn) {
   if (!_qd.store) { copyToClipboard('', btn); return; }
   const a = _qd.agg || {};
-  const head = [`## ${_qd.store} — per-question detail`];
+  const head = [`## ${_qd.store}${_qd.run ? ` (run ${_qd.run})` : ''} — per-question detail`];
   const meta = [];
   if (a.hit_rate != null) meta.push(`HR ${a.hit_rate.toFixed(3)}`);
   if (a.mrr != null) meta.push(`MRR ${a.mrr.toFixed(3)}`);
@@ -1734,7 +1738,7 @@ document.addEventListener('DOMContentLoaded', function() {
   // every refresh) ──
   document.addEventListener('click', function(e) {
     const link = e.target.closest('.sname-link');
-    if (link && link.dataset.store) { openStoreDetail(link.dataset.store); return; }
+    if (link && link.dataset.store) { openStoreDetail(link.dataset.store, link.dataset.run || ''); return; }
     if (e.target.closest('[data-qd-close]')) { closeQd(); return; }
     const fbtn = e.target.closest('[data-qdfilter]');
     if (fbtn) { _qd.filter = fbtn.dataset.qdfilter; _qdRenderFilters(); renderQdList(); return; }
@@ -2225,6 +2229,8 @@ async function clearThenDelete(id) {
 let currentRuns = [];
 let runPick = [];          // run ids checked for compare, in click order: A then B
 let currentCompare = null;
+let openRunId = null;      // the run whose numbers are open under its row; null = none
+let openRunHtml = '';      // what that row shows: kept so a refresh of the list redraws it
 
 async function refreshRuns() {
   const body = document.getElementById('runs-body');
@@ -2343,9 +2349,9 @@ function _runsTable(rows) {
     const when = String(r.finished_at || '').replace('T', ' ').slice(0, 16);
     const cfg = r.bundle ? `${escapeHtml(r.bundle)} \u00b7 ${escapeHtml(r.config_name || '?')}${r.config_edited ? ' (edited)' : ''}`
               : (r.config_name ? escapeHtml(r.config_name) : `<span class="muted">${escapeHtml(r.project_name || 'uploaded')}</span>`);
-    html += `<tr class="${tag ? 'picked' : ''}">`
+    html += `<tr class="${tag ? 'picked' : ''}${r.id === openRunId ? ' run-open' : ''}">`
           + `<td><label class="pick"><input type="checkbox" ${pick >= 0 ? 'checked' : ''} onchange="pickRun('${escapeHtml(r.id)}', this.checked)"/> ${tag}</label></td>`
-          + `<td><a href="#" class="run-link" onclick="openRun('${escapeHtml(r.id)}'); return false;" title="${escapeHtml(r.id)}">${escapeHtml(when)}</a>`
+          + `<td><a href="#" class="run-link" onclick="openRun('${escapeHtml(r.id)}'); return false;" title="${escapeHtml(r.id)}: click for its numbers, click again to close">${escapeHtml(when)}</a>`
           + `<div class="muted mono">${escapeHtml(r.id)}</div></td>`
           + `<td>${escapeHtml(r.kind)}${r.knobs && r.knobs.mode ? ` <span class="muted">${escapeHtml(r.knobs.mode)}</span>` : ''}`
           + (r.origin === 'imported' ? ` <span class="catch-tag" title="came with bundle ${escapeHtml(r.imported_from || '')} as a baseline${r.imported_at ? ', imported ' + escapeHtml(String(r.imported_at).replace('T', ' ').slice(0, 16)) : ''}">baseline</span>` : '') + '</td>'
@@ -2354,6 +2360,7 @@ function _runsTable(rows) {
           + `<td>${_headlineCell(r)}</td>`
           + `<td class="muted">${r.duration_seconds != null ? r.duration_seconds + 's' : '-'}</td>`
           + `<td><button class="btn-sm icon-btn danger" onclick="deleteRun('${escapeHtml(r.id)}')" title="Delete this run" aria-label="Delete run ${escapeHtml(r.id)}">${_icon('trash')}</button></td></tr>`;
+    if (r.id === openRunId) html += `<tr class="run-detail-row"><td colspan="8"><div id="run-detail">${openRunHtml}</div></td></tr>`;
   }
   return html + '</table>';
 }
@@ -2370,6 +2377,7 @@ async function deleteRun(id) {
   try {
     const r = await authFetch(`/eval/runs/${encodeURIComponent(id)}`, { method: 'DELETE' });
     if (!r.ok) { alert(`delete failed (HTTP ${r.status})`); return; }
+    if (openRunId === id) { openRunId = null; openRunHtml = ''; }      // its numbers went with it
     refreshRuns();
   } catch (e) {
     alert('delete failed: ' + (e.message || e));
@@ -2403,13 +2411,30 @@ function _tagTable(byTag, open) {
   return html + '</table></details>';
 }
 
+// A run's numbers open under its own row, and a second click on the same run
+// closes them. The row is redrawn by renderRuns, so the open run is state, not DOM.
+function _showOpenRun(html) {
+  openRunHtml = html;
+  renderRuns();
+  const el = document.getElementById('run-detail');
+  if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+function closeRun() {
+  openRunId = null;
+  openRunHtml = '';
+  renderRuns();
+}
+
 async function openRun(id) {
-  const host = document.getElementById('compare-body');
-  if (!host) return;
-  host.innerHTML = '<div class="loading">loading\u2026</div>';
+  if (openRunId === id) { closeRun(); return; }
+  openRunId = id;
+  _showOpenRun('<div class="loading">loading\u2026</div>');
+  const host = { set innerHTML(h) { if (openRunId === id) _showOpenRun(h); } };
   try {
     const r = await api(`/eval/runs/${encodeURIComponent(id)}`);
-    let html = `<div class="panel-hr"></div><h3 class="run-title">${escapeHtml(_runTitle(r))}</h3>`;
+    let html = '<div class="copy-row"><button class="btn-sm" onclick="closeRun()" title="Close this run\u2019s numbers">\u2715 close</button></div>'
+             + `<h3 class="run-title">${escapeHtml(_runTitle(r))}</h3>`;
     const meta = [];
     if (r.probe_version) meta.push(`probe ${r.probe_version}`);
     for (const [k, v] of Object.entries(r.versions || {})) meta.push(`${k} ${v}`);
@@ -2421,7 +2446,10 @@ async function openRun(id) {
     const stores = Object.keys(r.headline || {});
     const metrics = [...new Set(stores.flatMap(s => Object.keys(r.headline[s])))].sort();
     if (stores.length) {
-      html += '<table class="store-table"><tr><th>Metric</th>' + stores.map(s => `<th>${escapeHtml(s)}</th>`).join('') + '</tr>';
+      html += '<div class="muted">Click a store for this run’s questions: where the answer ranked, what came back, what missed.</div>';
+      html += '<table class="store-table"><tr><th>Metric</th>' + stores.map(s =>
+        `<th><span class="sname-link" data-store="${escapeHtml(s)}" data-run="${escapeHtml(r.id)}" `
+        + `title="click for this run’s per-question detail: rank, docket, misses">${escapeHtml(s)}</span></th>`).join('') + '</tr>';
       for (const m of metrics) html += `<tr><td>${escapeHtml(m)}</td>` + stores.map(s => `<td>${_num(r.headline[s][m])}</td>`).join('') + '</tr>';
       html += '</table>';
     }
@@ -2441,14 +2469,22 @@ async function compareRuns() {
     const c = await api(`/eval/compare?a=${encodeURIComponent(runPick[0])}&b=${encodeURIComponent(runPick[1])}`);
     currentCompare = c;
     host.innerHTML = renderCompare(c);
+    // asked for from a group's header far down the list, it would open out of sight
+    host.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   } catch (e) {
     host.innerHTML = `<div class="empty">Error: ${escapeHtml(e.message || e)}</div>`;
   }
 }
 
+function closeCompare() {
+  currentCompare = null;
+  const host = document.getElementById('compare-body');
+  if (host) host.innerHTML = '';
+}
+
 function renderCompare(c) {
-  let html = '<div class="panel-hr"></div>';
-  html += '<div class="copy-row"><button class="btn-sm copy-btn" onclick="copyCompare(this)">Copy compare</button></div>';
+  let html = '<div class="copy-row"><button class="btn-sm copy-btn" onclick="copyCompare(this)">Copy compare</button>'
+           + ' <button class="btn-sm" onclick="closeCompare()" title="Close this compare">\u2715 close</button></div>';
   html += `<h3 class="run-title">A: ${escapeHtml(_runTitle(c.a))}</h3><h3 class="run-title">B: ${escapeHtml(_runTitle(c.b))}</h3>`;
   if (!c.same_questions) {
     html += '<div class="note err"><span class="label">\u26A0 different question sets:</span> these runs were graded on '
