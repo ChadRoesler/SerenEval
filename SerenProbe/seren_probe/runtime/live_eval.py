@@ -344,7 +344,7 @@ def run_topology_evaluation(topology, url_of, questions, *, seed_by_store=None,
                             k: int = 10, post=post, delete=_delete, get_params=_get_params,
                             seed: bool = True, max_parallel_stores: int = 8,
                             max_parallel_questions: int = 8,
-                            report_progress: bool = False) -> dict:
+                            report_progress: bool = False, key_of=None) -> dict:
     """Eval every store in a compiled topology as a dynamic column against the
     uploaded questions. Seeds via seed_from_plan first (unless a seed_result is
     passed or seed=False). Transport is injectable for testing; defaults hit the
@@ -473,7 +473,7 @@ def run_topology_evaluation(topology, url_of, questions, *, seed_by_store=None,
     live_import_report: dict = {}
     if seed and any(getattr(n, "live_url", None) for n in topology.loci + topology.memory):
         from .live_import import import_live_stores
-        live_import_report = import_live_stores(topology, url_of)
+        live_import_report = import_live_stores(topology, url_of, key_of=key_of)
 
     by_kind = {"loci": [], "memory": [], "corpus": []}
     for q in questions:

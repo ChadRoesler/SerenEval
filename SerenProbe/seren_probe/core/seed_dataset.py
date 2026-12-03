@@ -90,6 +90,9 @@ class SatelliteItem:
     text: str                 # the episode
     topic: str | None = None  # None -> the core's
     ref: str | None = None
+    # refs of OTHER long items this episode also hangs on: one episode behind more
+    # than one core. It is attached once every core it names has landed.
+    also: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -858,6 +861,11 @@ def _land_long(url: str, run: list, landed: dict[str, str], post, on_progress=No
     ids: dict[int, str] = {}                       # id(item) -> the long id it became
     waiting = list(run)
     attaches: list[tuple] = []                     # (item, satellite) whose core landed earlier
+
+    def placeable(pair) -> bool:
+        # its own core has an id, and so has every other core it hangs on
+        it, s = pair
+        return id(it) in ids and all(a in landed for a in s.also)
     while waiting or attaches:
         ops: list[dict] = []
         roles: list[tuple] = []                    # per op: ("core", item) | ("sat", item, satellite)
@@ -871,6 +879,9 @@ def _land_long(url: str, run: list, landed: dict[str, str], post, on_progress=No
                 ops.append({"kind": "new_core", "content": it.text, "topic": it.topic})
                 roles.append(("core", it))
                 for s in it.satellites:
+                    if s.also:                     # waits for the other cores it hangs on
+                        attaches.append((it, s))
+                        continue
                     ops.append({"kind": "attach", "content": s.text, "topic": s.topic or it.topic,
                                 "target_op": at})
                     roles.append(("sat", it, s))
@@ -886,18 +897,22 @@ def _land_long(url: str, run: list, landed: dict[str, str], post, on_progress=No
                 attaches.extend((it, s) for s in it.satellites)
             else:
                 later.append(it)
-        ready = [x for x in attaches if id(x[0]) in ids]
-        attaches = [x for x in attaches if id(x[0]) not in ids]
+        ready = [x for x in attaches if placeable(x)]
+        attaches = [x for x in attaches if not placeable(x)]
         for it, s in ready:
-            ops.append({"kind": "attach", "content": s.text, "topic": s.topic or it.topic,
-                        "target_core_id": ids[id(it)]})
+            op = {"kind": "attach", "content": s.text, "topic": s.topic or it.topic,
+                  "target_core_id": ids[id(it)]}
+            if s.also:
+                op["also_target_core_ids"] = [landed[a] for a in s.also]
+            ops.append(op)
             roles.append(("sat", it, s))
         if not ops:
             if later:
                 missing = sorted({it.supersedes for it in later})
                 raise ValueError(f"{len(later)} long item(s) supersede a ref that is not an earlier long "
                                  f"item in this store's seed: {', '.join(missing[:6])}")
-            raise ValueError(f"{len(attaches)} satellite(s) wait on a core the review returned no id for")
+            raise ValueError(f"{len(attaches)} satellite(s) wait on a core the review returned no id for, "
+                             f"or on another core they also hang on that never landed in this store")
         did = (post(url, "/drafts", {"summary": "seren-probe seed", "operations": ops}) or {}).get("id", "")
         review = post(url, f"/drafts/{did}/review",
                       {"decisions": [{"op": i, "verdict": "approve", "restate": False} for i in range(len(ops))]})

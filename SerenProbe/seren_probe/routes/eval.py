@@ -342,7 +342,10 @@ async def seed_eval(request: Request):
         live_import_report: dict = {}
         if any(getattr(n, "live_url", None) for n in topo.loci + topo.memory):
             from ..runtime.live_import import import_live_stores
-            live_import_report = await run_in_threadpool(import_live_stores, topo, ts["url_of"])
+            from ..runtime import keys as _keys
+            cfg = getattr(request.app.state, "config", None)
+            live_import_report = await run_in_threadpool(
+                lambda: import_live_stores(topo, ts["url_of"], key_of=lambda name: _keys.resolve(name, cfg)))
     except Exception as exc:
         logger.error("Seed-only run failed: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc))

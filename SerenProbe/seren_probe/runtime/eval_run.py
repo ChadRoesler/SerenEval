@@ -162,6 +162,7 @@ async def run_topology_eval(state, body: dict | None = None) -> dict:
         # plain worker thread to spawn its own per-store pool from, instead of
         # fighting the event loop for it.
         from starlette.concurrency import run_in_threadpool
+        from . import keys as _keys
         results = await run_in_threadpool(
             run_topology_evaluation,
             topo, ts["url_of"], ei.questions,
@@ -179,7 +180,9 @@ async def run_topology_eval(state, body: dict | None = None) -> dict:
             # the seed too.
             max_parallel_stores=body.get("max_parallel_stores", 8),
             max_parallel_questions=body.get("max_parallel_questions", 1),
-            report_progress=True)
+            report_progress=True,
+            # a node that copies a live store may name a key Probe holds (LiveStoreKey)
+            key_of=lambda name: _keys.resolve(name, getattr(state, "config", None)))
     except Exception as exc:
         logger.error("Topology eval failed: %s", exc)
         raise EvalFailed(str(exc)) from exc

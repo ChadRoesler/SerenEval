@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .keynames import parse_keys
+from .keynames import KEY_NAME_RE, parse_keys
 
 VALID_FLAGS: dict[str, set[str]] = {
     "loci":   {"vector", "mcp"},
@@ -156,6 +156,7 @@ class ResolvedNode:
     # atomic-vs-fat Loci shapes): kept out of the catch-all, and its sitting out of
     # every fan is not warned about. NegativeTest stands alone the same way.
     standalone: bool = False
+    live_key: str | None = None      # the NAME of a key Probe holds, sent as the bearer on every read of live_url
 
 
 @dataclass
@@ -256,6 +257,7 @@ class _Pending:
     seed_ref: str | list | None = None
     negative_test: bool = False
     live_url: str | None = None
+    live_key: str | None = None
     questions_ref: str | list | None = None
     node_config: dict | None = None   # Loci/Memory per-node Config (partial service yaml)
     version: str = ""                 # the node's own Version: pin, normalised
@@ -354,6 +356,7 @@ def _parse_section(pc: dict, section: str, count_key: str, cfg_key: str,
         seed_ref = None
         negative_test = False
         live_url: str | None = None
+        live_key: str | None = None
         node_config: dict | None = None   # Loci/Memory per-node Config (partial service yaml)
         # Questions are PER-NODE now: a node declares the set it is expected to ANSWER.
         # Allowed on a corpus too, and that is the interesting one -- a corpus's own
@@ -362,7 +365,7 @@ def _parse_section(pc: dict, section: str, count_key: str, cfg_key: str,
         questions_ref = _as_ref(entry.get("Questions"), f"{section}: node {name!r} Questions", errors)
         standalone = False
         if is_corpus:
-            for stray in ("Seed", "NegativeTest", "LiveStoreUrl", "Standalone"):
+            for stray in ("Seed", "NegativeTest", "LiveStoreUrl", "LiveStoreKey", "Standalone"):
                 if stray in entry:
                     warnings.append(f"{section}: node {name!r} has {stray!r}, which does nothing on a "
                                     f"corpus - corpora fan already-seeded stores. Remove it.")
@@ -389,6 +392,21 @@ def _parse_section(pc: dict, section: str, count_key: str, cfg_key: str,
                 errors.append(f"{section}: node {name!r} sets BOTH Seed and LiveStoreUrl - pick one. "
                               f"LiveStoreUrl copies real data from a live store (read-only); "
                               f"Seed uses synthetic data.")
+            # LiveStoreKey: the NAME of a key Probe holds (the Keys tab, or `keys:` in
+            # seren-probe.yaml), sent as the bearer when the live store is read. An
+            # installed store has a bearer, so without this the copy is refused at
+            # the door. A name and never the key: a config travels in a bundle.
+            key_raw = entry.get("LiveStoreKey")
+            if key_raw is not None:
+                if not isinstance(key_raw, str) or not KEY_NAME_RE.match(key_raw.strip()):
+                    errors.append(f"{section}: node {name!r} LiveStoreKey must be the NAME of a key Probe holds "
+                                  f"(1-64 characters of a-z, 0-9, '.', '_' or '-'), never the key itself: "
+                                  f"put the key on the Keys tab and name it here.")
+                elif not live_raw:
+                    errors.append(f"{section}: node {name!r} has a LiveStoreKey and no LiveStoreUrl - "
+                                  f"there is no live store for the key to open.")
+                else:
+                    live_key = key_raw.strip()
             # Per-node Config: a PARTIAL of the service yaml, laid over DefaultConfig.
             nc = entry.get("Config")
             if nc is not None and not isinstance(nc, dict):
@@ -402,7 +420,7 @@ def _parse_section(pc: dict, section: str, count_key: str, cfg_key: str,
         pend.append(_Pending(name=name, port=port, flags=flags, generated=False,
                              stores=entry.get("Stores") if is_corpus else None, idx=i,
                              seed_ref=seed_ref, negative_test=negative_test, live_url=live_url,
-                             questions_ref=questions_ref, node_config=node_config, version=version,
+                             live_key=live_key, questions_ref=questions_ref, node_config=node_config, version=version,
                              keys=node_keys, standalone=standalone))
 
     # Pass 1: bounds  Count-1 <= len <= Count
@@ -742,12 +760,12 @@ def compile_topology(probe_config: dict) -> CompiledTopology:
     # since it's a partial of the service's nested yaml). Empty => no yaml mounted => the
     # container boots on its installed defaults.
     loci = [ResolvedNode(p.name, KIND["loci"], p.port, p.flags, p.generated, p.seed_ref,
-                         p.negative_test, p.live_url, p.questions_ref,
+                         p.negative_test, p.live_url, p.questions_ref, live_key=p.live_key,
                          config=_deep_merge(loci_default_cfg, p.node_config or {}), version=p.version,
                          keys=dict(p.keys or {}), standalone=p.standalone)
             for p in loci_p]
     memory = [ResolvedNode(p.name, KIND["memory"], p.port, p.flags, p.generated, p.seed_ref,
-                           p.negative_test, p.live_url, p.questions_ref,
+                           p.negative_test, p.live_url, p.questions_ref, live_key=p.live_key,
                            config=_deep_merge(mem_default_cfg, p.node_config or {}), version=p.version,
                            keys=dict(p.keys or {}), standalone=p.standalone)
               for p in mem_p]

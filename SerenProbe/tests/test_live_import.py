@@ -370,3 +370,152 @@ def test_round_trip_through_real_memory_keeps_cores_satellites_and_supersessions
                 a.state.store.close()
             except Exception:  # noqa: BLE001
                 pass
+
+
+# ── a live store with a bearer: the node names a key Probe holds ─────────────
+# An installed store has a bearer, so a copy that sends none is refused at the
+# door (found 2 Dec 2026, the first time a real install was pointed at). The
+# config names WHICH held key to send; the key itself is never in a config.
+
+class _Node:
+    def __init__(self, name, live_url=None, live_key=None):
+        self.name, self.live_url, self.live_key = name, live_url, live_key
+
+
+class _KeyedRecorder(Recorder):
+    """A live side that wants a bearer, and notes the one each read carried."""
+    def __init__(self, wants=None, **kw):
+        super().__init__(**kw)
+        self.wants, self.seen = wants or {}, []
+
+    def get(self, url, path, params=None, headers=None):
+        auth = (headers or {}).get("Authorization")
+        self.seen.append((url, path, auth))
+        if url in self.wants and auth != f"Bearer {self.wants[url]}":
+            import httpx
+            req = httpx.Request("GET", f"{url}{path}")
+            raise httpx.HTTPStatusError("refused", request=req, response=httpx.Response(401, request=req))
+        return super().get(url, path, params)
+
+
+LIVE_L, LIVE_M = "http://h:7422", "http://h:7420"
+POD = {"l": "http://127.0.0.1:1", "m": "http://127.0.0.1:3"}
+
+
+def _keyed_topo(loci_key="loci-key", mem_key="mem-key"):
+    class Topo:
+        loci = [_Node("l", LIVE_L, loci_key)]
+        memory = [_Node("m", LIVE_M, mem_key)]
+    return Topo()
+
+
+def test_a_named_key_rides_as_the_bearer_on_the_live_reads_and_nowhere_else():
+    r = _KeyedRecorder(wants={LIVE_L: "s3cret-l", LIVE_M: "s3cret-m"})
+    held = {"loci-key": "s3cret-l", "mem-key": "s3cret-m"}
+    out = li.import_live_stores(_keyed_topo(), POD, post=r.post, get=r.get, delete=r.delete, key_of=held.get)
+    assert out["l"]["facts"] == 2 and out["m"]["short"] == 1
+    assert (out["l"]["key"], out["m"]["key"]) == ("loci-key", "mem-key"), "the report names the key"
+    assert "s3cret" not in repr(out), "and never carries it"
+    assert {a for u, _p, a in r.seen if u == LIVE_L} == {"Bearer s3cret-l"}
+    assert {a for u, _p, a in r.seen if u == LIVE_M} == {"Bearer s3cret-m"}, "each store its own key"
+    assert all(a is None for u, _p, a in r.seen if u not in (LIVE_L, LIVE_M)), "the pod's stores are never sent one"
+    assert all(c[0] == "GET" for c in r.calls if c[1] in (LIVE_L, LIVE_M)), "still read-only on the live side"
+
+
+def test_a_key_probe_does_not_hold_stops_the_copy_before_anything_is_written():
+    r = _KeyedRecorder(wants={LIVE_L: "s3cret-l", LIVE_M: "s3cret-m"})
+    with pytest.raises(li.LiveStoreRefused) as said:
+        li.import_live_stores(_keyed_topo(), POD, post=r.post, get=r.get, delete=r.delete,
+                              key_of={"loci-key": "s3cret-l"}.get)          # the Memory's key is not held
+    assert "'mem-key'" in str(said.value) and "Keys tab" in str(said.value) and "'m'" in str(said.value)
+    assert r.calls == [] and r.seen == [], "nothing read, nothing written: not half a copy"
+    with pytest.raises(li.LiveStoreRefused):
+        li.import_live_stores(_keyed_topo(), POD, post=r.post, get=r.get, delete=r.delete)      # no key holder at all
+
+
+def test_a_store_that_wants_a_key_says_so_in_words_that_name_the_fix():
+    r = _KeyedRecorder(wants={LIVE_L: "s3cret-l"})
+    class NoKey:
+        loci, memory = [_Node("l", LIVE_L)], []
+    with pytest.raises(li.LiveStoreRefused) as said:
+        li.import_live_stores(NoKey(), POD, post=r.post, get=r.get, delete=r.delete)
+    assert "401" in str(said.value) and "LiveStoreKey" in str(said.value) and LIVE_L in str(said.value)
+    with pytest.raises(li.LiveStoreRefused) as wrong:
+        li.import_live_stores(_keyed_topo(mem_key=None), {**POD}, post=r.post, get=r.get, delete=r.delete,
+                              key_of={"loci-key": "not-it"}.get)
+    assert "'loci-key' was refused" in str(wrong.value) and "not-it" not in str(wrong.value), "names the key, never shows it"
+
+
+def test_a_store_with_no_bearer_is_read_as_it_always_was():
+    r = Recorder()            # its get() takes no headers at all: an unkeyed node must not send any
+    class Open:
+        loci, memory = [_Node("l", LIVE_L)], [_Node("m", LIVE_M)]
+    out = li.import_live_stores(Open(), POD, post=r.post, get=r.get, delete=r.delete)
+    assert out["l"]["facts"] == 2 and "key" not in out["l"]
+
+
+def test_the_config_takes_a_key_by_name_and_refuses_anything_else():
+    from seren_probe.core.topology import TopologyError, compile_topology
+    def cfg(**node):
+        return {"ProbeConfig": {"StartingPort": 7520,
+                                "Loci": {"LociCount": 1, "LociConfigs": [{"Name": "l", "Port": 7521, **node}]},
+                                "Memory": {"MemoryCount": 1, "MemoryConfigs": [{"Name": "m", "Port": 7520}]},
+                                "Corpus": {"CorpusCount": 1, "CorpusConfigs": [
+                                    {"Name": "c", "Port": 7524, "Stores": [{"Store": "l"}, {"Store": "m"}]}]}}}
+    topo = compile_topology(cfg(LiveStoreUrl="http://192.0.2.10:7422", LiveStoreKey="alice-loci"))
+    node = next(n for n in topo.loci if n.name == "l")
+    assert (node.live_url, node.live_key) == ("http://192.0.2.10:7422", "alice-loci")
+    assert next(n for n in topo.memory).live_key is None
+    with pytest.raises(TopologyError) as pasted:
+        compile_topology(cfg(LiveStoreUrl="http://192.0.2.10:7422", LiveStoreKey="Bearer abc/DEF+123=="))
+    assert any("never the key itself" in e for e in pasted.value.errors), pasted.value.errors
+    with pytest.raises(TopologyError) as orphan:
+        compile_topology(cfg(LiveStoreKey="alice-loci"))
+    assert any("no LiveStoreUrl" in e for e in orphan.value.errors), orphan.value.errors
+
+
+def test_round_trip_through_real_memory_keeps_an_episode_on_every_core_it_hangs_on(tmp_path):
+    """An episode behind more than one core kept its first home only in a copy
+    (found 2 Dec 2026, on a store where one satellite in six had two)."""
+    pytest.importorskip("seren_memory")
+    from fastapi.testclient import TestClient
+    from seren_memory.app import create_app
+    from seren_memory.config import ConsolidatorConfig, MemoryConfig, StorageConfig
+    from seren_probe.core.seed_dataset import MemoryItem, SatelliteItem, _seed_one_store
+
+    apps = []
+
+    def app(name):
+        cfg = MemoryConfig(storage=StorageConfig(persist_dir=str(tmp_path / name)),
+                           consolidator=ConsolidatorConfig(enabled=False, pruned_safety_days=1))
+        a = create_app(cfg, embedding_function=_Words(), _allow_store_reset=True)
+        apps.append(a)
+        return TestClient(a)
+    try:
+        with app("live") as live, app("target") as tgt:
+            post, get, delete = _bridge({LIVE_MEM: live, TGT_MEM: tgt})
+            _seed_one_store("live", [
+                MemoryItem("long", "the harbour wall was rebuilt in stone", topic="harbour", ref="wall"),
+                MemoryItem("long", "the storm of the ninth year sank six ships", topic="storm", ref="storm",
+                           satellites=[SatelliteItem("the storm broke the old harbour wall", also=["wall"]),
+                                       SatelliteItem("the lamp keeper counted the masts at dawn")]),
+            ], LIVE_MEM, "memory", post)
+            c = li.import_memory(LIVE_MEM, TGT_MEM, post=post, get=get, delete=delete)
+            assert (c["long"], c["satellites"], c["shared"], c["orphans"]) == (2, 2, 1, 0)
+
+            def homes(client):
+                rows = client.get("/long", params={"include_superseded": True,
+                                                   "include_satellites": True}).json()["entries"]
+                by_id = {r["id"]: r["content"] for r in rows}
+                return {r["content"]: (by_id.get(r["metadata"].get("core_id")),
+                                       sorted(by_id.get(a) for a in (r["metadata"].get("also_core_ids") or [])))
+                        for r in rows if r["metadata"].get("kind") == "satellite"}
+            assert homes(live)["the storm broke the old harbour wall"][1] == ["the harbour wall was rebuilt in stone"], \
+                "the live store is as it was seeded: one episode, two cores"
+            assert homes(tgt) == homes(live), "and the copy keeps both homes"
+    finally:
+        for a in apps:
+            try:
+                a.state.store.close()
+            except Exception:  # noqa: BLE001
+                pass

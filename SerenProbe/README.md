@@ -143,6 +143,24 @@ The **corpus** questions are where docket coverage earns its keep: give each *se
 
 **Negative (decoy) stores.** Mark a store `NegativeTest: true` and give it an unrelated `Seed`, and it's seeded with *only* that decoy — never the defaults — so you can prove a store *stays quiet* on questions it shouldn't answer. It's kept out of the catch-all, and the Eval tab reads it as ✓ *stayed quiet* / ✗ *leaked* instead of a bare zero.
 
+**A copy of a store you already keep.** Every Loci and Memory is shaped by whoever keeps it, so the knobs that suit
+one are not the knobs that suit another. Give a node a `LiveStoreUrl` in place of a `Seed` and it is filled with a copy
+of that live store: read-only on the live side (GETs, nothing else), and it keeps the story, not just the latest
+values: a fact's earlier values and why each changed, a core's satellites, an episode on every core it hangs on, and a
+core that was replaced landed as a core and then superseded, the way it happened. An installed store has a bearer, so
+name the key Probe should send with `LiveStoreKey`: the NAME of a key on the Keys tab, never the key itself, so a config
+can still travel in a bundle. A key Probe does not hold stops the copy before anything is written. A memory keeps the
+id it has in the live store as its ref, so a question can point at a real memory with `expect_ref`.
+
+```yaml
+  Memory:
+    MemoryConfigs:
+      - { Name: mine-mem,  Port: 7520, LiveStoreUrl: "http://192.0.2.10:7420", LiveStoreKey: my-memory }
+  Loci:
+    LociConfigs:
+      - { Name: mine-loci, Port: 7521, Flags: [vector], LiveStoreUrl: "http://192.0.2.10:7422", LiveStoreKey: my-loci }
+```
+
 **Standalone stores.** A store no corpus fans normally draws a warning, because usually it was forgotten. Mark it `Standalone: true` when it's on its own *on purpose*, an A/B of the store itself (worldgen's atomic-vs-fat Loci shapes, each with the vector and on the floor), scored as its own column against its own `Questions`. It's kept out of the catch-all and the warning goes quiet; a corpus that fans it anyway is warned about instead.
 
 A complete, validated example ships in [`examples/`](examples/): `meridian.loci.yaml` + `meridian.memory.yaml` + `meridian.questions.yaml` — a small interlocking fictional stack with three multi-fact briefing questions — plus `unrelated.yaml`, an off-topic seed for a decoy store. The test suite loads them, so they cannot quietly stop being true. Point the ProbeConfig's `Default*Seed` / `DefaultQuestions` at them (or inline the content for a fully self-contained upload), then just `POST /eval/run` with an empty body.

@@ -40,11 +40,48 @@ def _post(url, path, body, timeout=30.0):
     return r.json() if r.content else {}
 
 
-def _get(url, path, params=None, timeout=30.0):
+def _get(url, path, params=None, timeout=30.0, headers=None):
     import httpx
-    r = httpx.get(f"{url}{path}", params=params or {}, timeout=timeout)
+    r = httpx.get(f"{url}{path}", params=params or {}, timeout=timeout, headers=headers or None)
     r.raise_for_status()
     return r.json() if r.content else {}
+
+
+class LiveStoreRefused(Exception):
+    """A live store could not be read for the copy, said so that whoever wrote the
+    config knows which node, which store and what to do about it."""
+
+
+def _reader(node, get, key_of):
+    """The read function for one node's live store. With a LiveStoreKey the key
+    Probe holds under that name rides as the bearer, on reads of THAT live url
+    and nothing else (the pod's own stores are never sent it). A store that
+    answers 401 or 403 is reported as what it is: a key missing or wrong."""
+    live = str(node.live_url).rstrip("/")
+    name = getattr(node, "live_key", None)
+    key = None
+    if name:
+        key = key_of(name) if key_of else None
+        if not key:
+            raise LiveStoreRefused(
+                f"node {node.name!r} reads {live} with the key named {name!r}, and Probe holds no key of that "
+                f"name: add it on the Keys tab (or under keys: in seren-probe.yaml) and seed again.")
+
+    def read(url, path, *args, **kw):
+        # passed on exactly as it was asked, so any reader handed in is called its own way
+        mine = str(url).rstrip("/") == live
+        try:
+            if mine and key:
+                return get(url, path, *args, headers={"Authorization": f"Bearer {key}"}, **kw)
+            return get(url, path, *args, **kw)
+        except Exception as exc:    # noqa: BLE001 - only a refusal at the live store's door is reworded
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if mine and status in (401, 403):
+                how = (f"the key named {name!r} was refused: is it this store's own bearer?" if name else
+                       "it wants a bearer: put the store's key on the Keys tab and name it on the node as LiveStoreKey")
+                raise LiveStoreRefused(f"node {node.name!r}: the live store at {live} answered {status}; {how}") from exc
+            raise
+    return read
 
 
 def _delete(url, path, timeout=15.0):
@@ -182,14 +219,27 @@ def import_loci(live_url, target_url, *, post=_post, get=_get, delete=_delete) -
 
 # ── Memory ────────────────────────────────────────────────────────────────
 
+def _replaced(row) -> bool:
+    """A core that another core replaced, as Memory keeps it: a satellite of the
+    core that replaced it, marked was_core and superseded_by."""
+    m = _meta(row)
+    return bool(m.get("kind") == "satellite" and m.get("was_core") and m.get("superseded_by"))
+
+
 def _long_items(rows) -> tuple[list, int]:
     """Live long-term rows -> the seeder's long items: each core with its satellites
     (oldest first), each superseding core naming the core it replaced, ordered so a
     supersede always follows what it supersedes. Refs are the live ids. Returns
     (items, orphans): a satellite whose core is not in the rows cannot be placed."""
     from ..core.seed_dataset import MemoryItem, SatelliteItem
-    cores = sorted((r for r in rows if _meta(r).get("kind") != "satellite" and r.get("id")), key=_created)
-    sats = sorted((r for r in rows if _meta(r).get("kind") == "satellite"), key=_created)
+    # A REPLACED core is kept by Memory as a satellite of the core that replaced it,
+    # marked was_core and superseded_by. It is a core that was superseded, and it is
+    # copied as one: landed as a core, then superseded, so the copy's Memory demotes
+    # it itself. Read as one more satellite (as this did until 2 Dec 2026) it landed
+    # as a plain episode, and the copied store had never changed its mind.
+    cores = sorted((r for r in rows if r.get("id") and (_meta(r).get("kind") != "satellite" or _replaced(r))),
+                   key=_created)
+    sats = sorted((r for r in rows if _meta(r).get("kind") == "satellite" and not _replaced(r)), key=_created)
     core_ids = {c["id"] for c in cores}
     under: dict[str, list] = {}
     orphans = 0
@@ -211,7 +261,10 @@ def _long_items(rows) -> tuple[list, int]:
             items.append(MemoryItem(
                 "long", str(c.get("content", "")), topic=topic, ref=c["id"],
                 satellites=[SatelliteItem(str(s.get("content", "")),
-                                          topic=(_topic(s) if _topic(s) != topic else None), ref=s.get("id"))
+                                          topic=(_topic(s) if _topic(s) != topic else None), ref=s.get("id"),
+                                          # an episode behind more than one core keeps every home it has here
+                                          also=[a for a in (_meta(s).get("also_core_ids") or [])
+                                                if a in core_ids and a != c["id"]])
                             for s in under.get(c["id"], [])],
                 supersedes=replaced.get(c["id"])))
             placed.add(c["id"])
@@ -222,11 +275,16 @@ def _long_items(rows) -> tuple[list, int]:
 def import_memory(live_url, target_url, *, post=_post, get=_get, delete=_delete) -> dict:
     """Copy every short, near and long entry from a live Memory into the container
     Memory. Read-only on live (GETs only); writes only hit target_url. Returns
-    per-tier counts, plus satellites, superseded cores and orphaned satellites.
+    per-tier counts, plus satellites, superseded cores and orphaned satellites;
+    `shared` is the satellites that hang on more than one core, and
+    `earlier_wordings` the ones that are a core's own earlier wording (was_core
+    with no superseded_by: a core reworded in place), which are copied as plain
+    satellites: their words and their home are kept, the mark is not.
 
     `delete` is accepted and unused since long-term stopped going through /short
     (19 Oct 2026); kept so callers that pass it keep working."""
-    counts = {"short": 0, "near": 0, "long": 0, "satellites": 0, "superseded": 0, "orphans": 0}
+    counts = {"short": 0, "near": 0, "long": 0, "satellites": 0, "superseded": 0, "orphans": 0,
+              "shared": 0, "earlier_wordings": 0}
 
     for row in _rows(get(live_url, "/short", {"limit": 1_000_000})):
         body = {"content": row.get("content", "")}
@@ -255,20 +313,33 @@ def import_memory(live_url, target_url, *, post=_post, get=_get, delete=_delete)
     counts["long"] = len(items)
     counts["satellites"] = sum(len(it.satellites) for it in items)
     counts["superseded"] = sum(1 for it in items if it.supersedes)
+    counts["shared"] = sum(1 for it in items for s in it.satellites if s.also)
+    counts["earlier_wordings"] = sum(1 for r in rows if _meta(r).get("kind") == "satellite"
+                                     and _meta(r).get("was_core") and not _meta(r).get("superseded_by"))
     return counts
 
 
-def import_live_stores(topology, url_of, *, post=_post, get=_get, delete=_delete) -> dict:
+def import_live_stores(topology, url_of, *, post=_post, get=_get, delete=_delete, key_of=None) -> dict:
     """For every Loci/Memory node carrying a LiveStoreUrl, copy its live data into
     the container target. Returns {node_name: {kind, source, ...counts}}. Read-only
-    on every live source; writes only ever hit url_of[node]."""
+    on every live source; writes only ever hit url_of[node].
+
+    key_of(name) hands back the key Probe holds under a name (runtime.keys.resolve);
+    a node that names one (LiveStoreKey) has it sent as the bearer on its reads.
+    Every node's key is looked up BEFORE anything is copied, so a missing key
+    stops the copy with nothing half-written. The report names the key a node
+    used and never its value."""
+    live = [(n, "loci") for n in topology.loci if getattr(n, "live_url", None)] + \
+           [(n, "memory") for n in topology.memory if getattr(n, "live_url", None)]
+    readers = {n.name: _reader(n, get, key_of) for n, _ in live}
     out: dict = {}
-    for n in topology.loci:
-        if getattr(n, "live_url", None):
-            out[n.name] = {"kind": "loci", "source": n.live_url,
-                           **import_loci_report(n.live_url, url_of[n.name], post=post, get=get, delete=delete)}
-    for n in topology.memory:
-        if getattr(n, "live_url", None):
-            c = import_memory(n.live_url, url_of[n.name], post=post, get=get, delete=delete)
-            out[n.name] = {"kind": "memory", "source": n.live_url, **c}
+    for n, kind in live:
+        read = readers[n.name]
+        if kind == "loci":
+            counts = import_loci_report(n.live_url, url_of[n.name], post=post, get=read, delete=delete)
+        else:
+            counts = import_memory(n.live_url, url_of[n.name], post=post, get=read, delete=delete)
+        out[n.name] = {"kind": kind, "source": n.live_url, **counts}
+        if getattr(n, "live_key", None):
+            out[n.name]["key"] = n.live_key
     return out
