@@ -142,7 +142,7 @@ def test_import_loci_rebuilds_each_keys_past_with_its_reasons():
     r = Recorder(facts=_FACTS_STORY)
     rep = li.import_loci_report(LIVE_LOCI, TGT_LOCI, post=r.post, get=r.get, delete=r.delete)
     assert ("GET", LIVE_LOCI, "/facts", {"include_superseded": True}) in r.calls
-    assert rep == {"facts": 1, "history": 2, "moved": 0, "flattened": 0, "forgotten": 1}
+    assert rep == {"facts": 1, "history": 2, "moved": 0, "flattened": 0, "forgotten": 1, "cited": 0, "cites_refused": 0}
     writes = [b for v, u, p, b in r.calls if p == "/fact"]
     # the order the live store saw: old was set beside db-01, at t=1
     assert [(w["key"], w["value"]) for w in writes] == [("db", "db-01"), ("old", "gone"), ("db", "db-02"),
@@ -157,7 +157,7 @@ def test_import_loci_rebuilds_each_keys_past_with_its_reasons():
 def test_import_loci_replays_moves_and_forgets_by_the_clock():
     r = Recorder(facts=_FACTS_MOVED)
     rep = li.import_loci_report(LIVE_LOCI, TGT_LOCI, post=r.post, get=r.get, delete=r.delete)
-    assert rep == {"facts": 1, "history": 1, "moved": 1, "flattened": 0, "forgotten": 1}
+    assert rep == {"facts": 1, "history": 1, "moved": 1, "flattened": 0, "forgotten": 1, "cited": 0, "cites_refused": 0}
     seen = [(v, p, (b or {}).get("key"), (b or {}).get("value")) for v, u, p, b in r.calls if u == TGT_LOCI]
     assert seen == [("POST", "/fact", "addr", "10.0.0.5"), ("POST", "/fact", "host", "old-box"),
                     ("DELETE", "/fact?project=p&key=host", None, None),
@@ -188,7 +188,7 @@ def test_an_older_target_takes_a_move_as_a_new_fact_and_a_forget_not_a_crash():
     The import used to die on the first move, half done."""
     r = OldLoci(facts=_FACTS_MOVED)
     rep = li.import_loci_report(LIVE_LOCI, TGT_LOCI, post=r.post, get=r.get, delete=r.delete)
-    assert rep == {"facts": 1, "history": 1, "moved": 0, "flattened": 1, "forgotten": 1}
+    assert rep == {"facts": 1, "history": 1, "moved": 0, "flattened": 1, "forgotten": 1, "cited": 0, "cites_refused": 0}
     seen = [(v, p, (b or {}).get("key"), (b or {}).get("value")) for v, u, p, b in r.calls if u == TGT_LOCI]
     assert seen == [("POST", "/fact", "addr", "10.0.0.5"), ("POST", "/fact", "host", "old-box"),
                     ("DELETE", "/fact?project=p&key=host", None, None),
@@ -307,7 +307,7 @@ def test_round_trip_through_real_loci_keeps_the_past(tmp_path):
                                           "why_changed": "one name for one box"})
         post, get, delete = _bridge({LIVE_LOCI: live, TGT_LOCI: tgt})
         rep = li.import_loci_report(LIVE_LOCI, TGT_LOCI, post=post, get=get, delete=delete)
-        assert rep == {"facts": 2, "history": 2, "moved": int(moves), "flattened": 0, "forgotten": 1}
+        assert rep == {"facts": 2, "history": 2, "moved": int(moves), "flattened": 0, "forgotten": 1, "cited": 0, "cites_refused": 0}
         hist = tgt.get("/fact/history", params={"project": "p", "key": "db"}).json()["history"]
         assert [h["value"] for h in hist] == ["db-03", "db-02", "db-01"]
         assert tgt.get("/fact", params={"project": "p", "key": "old"}).status_code == 404
@@ -519,3 +519,110 @@ def test_round_trip_through_real_memory_keeps_an_episode_on_every_core_it_hangs_
                 a.state.store.close()
             except Exception:  # noqa: BLE001
                 pass
+
+
+# ── a question can point at a real memory: the copy hands back its answer key ──
+# A copied memory keeps the id it has in the live store as its ref. The copy knew
+# which pod row each live row became and threw the list away, and the eval looked
+# for its answer key before the copy had run (found 2 Dec 2026, before the first
+# real pull: expect_ref against a copied store resolved nothing).
+
+def test_the_copy_hands_back_which_row_each_live_row_became():
+    r = Recorder(long=_LONG_STORY)
+    refs: dict = {}
+    li.import_memory("http://live:7420", "http://127.0.0.1:1", post=r.post, get=r.get, delete=r.delete, refs=refs)
+    assert set(refs) >= {"c1", "c2", "s1"}, "every long row that landed, by its live id"
+    assert "s9" not in refs, "an orphan never landed, so it has no copy to point at"
+    assert len(set(refs.values())) == len(refs) and all(refs.values()), "each to a row of its own"
+    shorts = [row["id"] for row in _SHORT["entries"] if row.get("id")]
+    assert all(s in refs for s in shorts), "short-term rows too"
+
+
+def test_the_answer_key_is_bound_per_node_and_bare():
+    class Topo:
+        loci = []
+        memory = [_Node("m", LIVE_M)]
+    r, out = Recorder(long=_LONG_STORY), {}
+    li.import_live_stores(Topo(), POD, post=r.post, get=r.get, delete=r.delete, refs_out=out)
+    assert out["m:c2"] == out["c2"] and out["m:c1"] and "m:s1" in out, "as the seeder binds a seed file's refs"
+
+
+def test_a_pod_that_already_holds_its_copy_is_matched_again_by_words():
+    live = {"/short": {"entries": [{"id": "L-s", "content": "the comet was seen"}]},
+            "/near": {"entries": []},
+            "/long": {"entries": [{"id": "L-a", "content": "twice told"}, {"id": "L-b", "content": "twice told"},
+                                  {"id": "L-new", "content": "written after the copy was made"}]}}
+    pod = {"/short": {"entries": [{"id": "p1", "content": "the comet was seen"}]},
+           "/near": {"entries": []},
+           "/long": {"entries": [{"id": "p2", "content": "twice told"}, {"id": "p3", "content": "twice told"}]}}
+    asked = []
+
+    def get(url, path, params=None, headers=None):
+        asked.append((url, path, (headers or {}).get("Authorization")))
+        return (live if url == LIVE_M else pod)[path]
+
+    class Topo:
+        loci = [_Node("l", LIVE_L, "loci-key")]            # a Loci copy needs no map: a key is its own answer
+        memory = [_Node("m", LIVE_M, "mem-key"), _Node("m-synthetic")]
+    out, unbound = li.live_ref_map(Topo(), {**POD, "m-synthetic": "http://127.0.0.1:9"}, get=get,
+                                   key_of={"mem-key": "s3cret-m"}.get)
+    assert (out["L-s"], out["L-a"], out["L-b"]) == ("p1", "p2", "p3"), "the same words, matched in order"
+    assert out["m:L-a"] == "p2" and unbound == ["L-new"], "and what has no copy is said, not guessed"
+    assert {a for u, _p, a in asked if u == LIVE_M} == {"Bearer s3cret-m"}, "the live side is read with its key"
+    assert {a for u, _p, a in asked if u != LIVE_M} == {None} and all(u != LIVE_L for u, _p, _a in asked)
+
+
+def test_the_copy_of_a_loci_keeps_what_each_fact_rests_on():
+    """The citations between facts are what a fact brings along as its reasons;
+    a copy without them is a store whose facts stand alone (found 2 Dec 2026)."""
+    r = Recorder()
+    r._data["/city"] = {"links": [
+        {"project": "p", "key": "retry_limit", "on_project": "p", "on_key": "gateway_timeout", "why": "sized against it"},
+        {"project": "p", "key": "retry_limit", "on_project": "*", "on_key": "no_friday_deploys", "why": None}]}
+    rep = li.import_loci_report("http://live:7422", "http://127.0.0.1:1", post=r.post, get=r.get, delete=r.delete)
+    cites = [c[3] for c in r.to("http://127.0.0.1:1") if c[2] == "/fact/cite"]
+    assert rep["cited"] == 2 and rep["cites_refused"] == 0
+    assert cites == [{"project": "p", "key": "retry_limit", "on_project": "p", "on_key": "gateway_timeout",
+                      "why": "sized against it"},
+                     {"project": "p", "key": "retry_limit", "on_project": "*", "on_key": "no_friday_deploys"}]
+    last_fact = max(i for i, c in enumerate(r.calls) if c[2] == "/fact")
+    assert all(i > last_fact for i, c in enumerate(r.calls) if c[2] == "/fact/cite"), "after every fact is live"
+    assert [c for c in r.calls if c[1] == "http://live:7422" and c[0] != "GET"] == [], "still read-only on the live side"
+    plain = Recorder()                                   # a live Loci that says nothing at /city has none to copy
+    assert li.import_loci_report("http://live:7422", "http://127.0.0.1:1", post=plain.post, get=plain.get,
+                                 delete=plain.delete)["cited"] == 0
+
+
+def test_an_episode_waits_for_a_core_that_lands_in_a_later_batch():
+    """Long items land in batches of about 48 operations. An episode on two cores
+    waited for its second only inside its own batch, and a real store's first copy
+    stopped with "satellites wait on a core that never landed" (2 Dec 2026)."""
+    from seren_probe.core.seed_dataset import MemoryItem, SatelliteItem, _seed_one_store
+    r = Recorder()
+    items = [MemoryItem("long", "the first core", ref="first",
+                        satellites=[SatelliteItem("an episode behind the first and the last", ref="shared", also=["last"])])]
+    items += [MemoryItem("long", f"filler core {i}", ref=f"fill{i}") for i in range(120)]      # three batches of them
+    items += [MemoryItem("long", "the last core", ref="last")]
+    part = _seed_one_store("m", items, "http://127.0.0.1:1", "memory", r.post)
+    refs = dict(part.refs)
+    assert {"first", "last", "shared"} <= set(refs), "all three landed"
+    drafts = [c[3]["operations"] for c in r.calls if c[2] == "/drafts"]
+    assert len(drafts) >= 3, "more than one batch, or this proves nothing"
+    shared = [op for ops in drafts for op in ops if op.get("content") == "an episode behind the first and the last"]
+    assert len(shared) == 1, "attached once, not once per batch"
+    assert shared[0]["target_core_id"] == refs["first"] and shared[0]["also_target_core_ids"] == [refs["last"]]
+    at = next(i for i, ops in enumerate(drafts) if shared[0] in ops)
+    last_at = next(i for i, ops in enumerate(drafts) if any(op.get("content") == "the last core" for op in ops))
+    assert at > last_at, "only after the core it also hangs on had landed"
+
+
+def test_an_episode_on_a_core_that_never_lands_is_said_at_the_end_not_mid_seed():
+    from seren_probe.core.seed_dataset import MemoryItem, SatelliteItem, _seed_one_store
+    r = Recorder()
+    items = [MemoryItem("long", "a core", ref="a", satellites=[SatelliteItem("stray", also=["nowhere"])]),
+             MemoryItem("long", "another", ref="b")]
+    with pytest.raises(ValueError) as said:
+        _seed_one_store("m", items, "http://127.0.0.1:1", "memory", r.post)
+    assert "nowhere" in str(said.value) and "never landed" in str(said.value)
+    assert any(op.get("content") == "another" for c in r.calls if c[2] == "/drafts" for op in c[3]["operations"]), \
+        "everything that could land did, before it was said"

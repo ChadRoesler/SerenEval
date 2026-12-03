@@ -453,6 +453,35 @@ def run_topology_evaluation(topology, url_of, questions, *, seed_by_store=None,
                 f"({', '.join(unresolved[:6])}{'...' if len(unresolved) > 6 else ''}). Questions "
                 f"expecting them are being scored against a MISSING answer key - treat those "
                 f"rows as unscored, not as misses.")
+    # A COPY OF A LIVE STORE (a node with a LiveStoreUrl) is filled here, BEFORE the
+    # answer key is checked: a copied memory keeps the id it has in the live store
+    # as its ref, so the copy is where those refs come from. It ran after the check
+    # until 2 Dec 2026 and threw its map away, so a question pointing at a real
+    # memory resolved nothing and the eval refused to score a copied store at all.
+    # Read-only on the live source (GETs); a live node was left out of
+    # seed_by_store by the resolver, so this is the only thing that fills it. On a
+    # pod that already holds its copy, the map is rebuilt by matching words.
+    live_import_report: dict = {}
+    if any(getattr(n, "live_url", None) for n in topology.loci + topology.memory):
+        from .live_import import import_live_stores, live_ref_map
+        live_refs: dict = {}
+        if seed:
+            # written through THIS eval's transport: the write guard, and the budget a
+            # draft of long-term operations needs (the copy's own is a flat 30 s, which
+            # a batch of forty-odd operations outruns on a box with no GPU)
+            live_import_report = import_live_stores(topology, url_of, post=post, key_of=key_of, refs_out=live_refs)
+        elif needed_refs:
+            live_refs, unbound = live_ref_map(topology, url_of, key_of=key_of)
+            if live_refs:
+                gt_notes.append(f"the stores already held their copy of a live store, so its memories were matched "
+                                f"to their copies again by their words ({len(live_refs) // 2} bound).")
+            if unbound:
+                gt_notes.append(f"WARNING: {len(unbound)} memories in the live store have no copy in the pod with "
+                                f"the same words ({', '.join(unbound[:6])}{'...' if len(unbound) > 6 else ''}): "
+                                f"written or reworded since the copy was made. Questions expecting them are "
+                                f"unscored, not misses.")
+        if live_refs:
+            ref_to_id = {**ref_to_id, **live_refs}
     if needed_refs:
         missing = sorted(r for r in needed_refs if not _ref_resolves(r))
         if len(missing) == len(needed_refs):
@@ -466,14 +495,6 @@ def run_topology_evaluation(topology, url_of, questions, *, seed_by_store=None,
             gt_notes.append(f"WARNING: {len(missing)} of {len(needed_refs)} expect_ref handles "
                             f"do not resolve: {', '.join(missing[:6])}")
 
-    # Live import: any node with a LiveStoreUrl gets its REAL data copied into the
-    # container store (read-only on the live source - only GETs). Runs alongside
-    # synthetic seeding; a live node was excluded from seed_by_store by the resolver,
-    # so this is the ONLY thing that populates it.
-    live_import_report: dict = {}
-    if seed and any(getattr(n, "live_url", None) for n in topology.loci + topology.memory):
-        from .live_import import import_live_stores
-        live_import_report = import_live_stores(topology, url_of, key_of=key_of)
 
     by_kind = {"loci": [], "memory": [], "corpus": []}
     for q in questions:

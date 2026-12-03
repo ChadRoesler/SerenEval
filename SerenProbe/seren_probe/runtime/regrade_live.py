@@ -56,6 +56,15 @@ logger = logging.getLogger(__name__)
 _METRICS = ("ndcg", "docket_coverage", "docket_density", "recall",
             "mrr", "hit_rate", "iou", "prec_omega")
 
+# The Corpus Callosum's knobs from after October 2026 (the page and its room for
+# satellites, citations, name edges and how edges are chosen): mapped under their
+# own names, read back from GET /stores, and swept LIVE only, since each changes
+# what the stores are asked or what rides after the packet.
+_NEWER_SCC_KNOBS = ("budget_tokens", "satellite_share", "satellite_share_from", "satellite_share_full",
+                    "satellite_top", "satellites_per_core", "satellite_order", "citation_edges_enabled",
+                    "citation_budget", "citation_top", "name_budget", "edge_rows", "name_share", "edge_order",
+                    "edge_witness", "witness_share", "name_near", "name_strong")
+
 # our CorpusRegrades knob name -> how it lands on SCC's /configure. Federation
 # knobs go top-level; loci_weight/loci_floor are PER-STORE overrides on the loci
 # store. (fusion_mode/min_per_store/fetch_multiplier are settable
@@ -71,7 +80,9 @@ _FED_KNOB = {"rrf_k": "k", "n_results": "n_results", "fetch_multiplier": "fetch_
              # The marked edges after the packet: topic neighbours (edges_*) and a
              # core's satellites / superseded core (satellite_*).
              "edges_enabled": "edges_enabled", "edge_budget": "edge_budget",
-             "satellite_edges_enabled": "satellite_edges_enabled", "satellite_budget": "satellite_budget"}
+             "satellite_edges_enabled": "satellite_edges_enabled", "satellite_budget": "satellite_budget",
+             # everything the Callosum has gained since: its own names (topology.FED_FIELD)
+             **{knob: knob for knob in _NEWER_SCC_KNOBS}}
 _STORE_KNOB = {"loci_weight": "weight", "loci_floor": "floor",
                "mem_weight": "weight", "mem_floor": "floor"}
 # Which store KIND each store-knob targets, so loci_* land on EVERY loci member and
@@ -81,7 +92,8 @@ _STORE_KNOB_KIND = {"loci_weight": "seren_loci", "loci_floor": "seren_loci",
                     "mem_weight": "seren_memory", "mem_floor": "seren_memory"}
 _READBACK = {"rrf_k", "n_results", "loci_weight", "loci_floor", "mem_weight", "mem_floor",
              "hops", "hop_terms", "hop_budget",
-             "satellite_edges_enabled", "satellite_budget"}   # GET /stores exposes these
+             "satellite_edges_enabled", "satellite_budget",
+             *_NEWER_SCC_KNOBS}                                # GET /stores exposes these
 
 
 def _post(url, path, body, timeout=30.0):
@@ -267,7 +279,10 @@ PACKET_COUPLED_KNOBS = frozenset({"hops", "hop_terms", "hop_budget",
                                   # (its cores, its centre topics), and the replay runs
                                   # with edges off: these sweep live only.
                                   "edges_enabled", "edge_budget",
-                                  "satellite_edges_enabled", "satellite_budget"})
+                                  "satellite_edges_enabled", "satellite_budget",
+                                  # and so does everything newer: what Memory is asked
+                                  # for, what rides after the packet, how a page is packed
+                                  *_NEWER_SCC_KNOBS})
 
 
 def is_packet_coupled(rset) -> bool:

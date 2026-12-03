@@ -809,9 +809,11 @@ def _seed_one_store(name: str, items: list, url: str, kind: str, post, on_progre
     landed: dict[str, str] = {}        # this store's long refs -> ids, for supersedes
     run: list = []                     # consecutive long items, up to _SEED_DRAFT_OPS operations
 
+    carried: list = []                 # episodes waiting on a core of a LATER batch: (core id, topic, satellite)
+
     def _flush():
         if run:
-            p.refs.extend(_land_long(url, run, landed, post, on_progress))
+            p.refs.extend(_land_long(url, run, landed, post, on_progress, carried=carried, last=False))
             p.count += len(run)
             run.clear()
 
@@ -833,10 +835,13 @@ def _seed_one_store(name: str, items: list, url: str, kind: str, post, on_progre
             p.refs.append((it.ref, minted))
         p.count += 1
     _flush()
+    if carried:                        # every batch has landed: place what waited, or say what never could
+        p.refs.extend(_land_long(url, [], landed, post, on_progress, carried=carried, last=True))
     return p
 
 
-def _land_long(url: str, run: list, landed: dict[str, str], post, on_progress=None) -> list[tuple[str, str]]:
+def _land_long(url: str, run: list, landed: dict[str, str], post, on_progress=None, *,
+               carried: list | None = None, last: bool = True) -> list[tuple[str, str]]:
     """Write a run of long items the way long-term is actually written: through a
     draft, approved. Returns (ref, id) for every core and satellite that has a ref.
 
@@ -856,7 +861,18 @@ def _land_long(url: str, run: list, landed: dict[str, str], post, on_progress=No
     round by another supersede, wait for the next round, by id. A round that can
     place nothing names a ref that never lands here, and that is said out loud: a
     store missing half its supersession chain would score as a store that forgot.
+
+    AN EPISODE ON MORE THAN ONE CORE (SatelliteItem.also) is attached once every
+    core it names has an id. Those cores may be in a later batch than its own, so
+    with last=False what still waits when this batch is done goes into `carried`
+    as (its core's id, its core's topic, the satellite) and the next call tries
+    again; only what waits after the LAST batch is an error. Called by itself
+    (no carried list, last=True) one run is the whole store, as before.
     """
+    carried = carried if carried is not None else []
+
+    def can_place(sat) -> bool:
+        return all(a in landed for a in sat.also)
     out: list[tuple[str, str]] = []
     ids: dict[int, str] = {}                       # id(item) -> the long id it became
     waiting = list(run)
@@ -866,7 +882,7 @@ def _land_long(url: str, run: list, landed: dict[str, str], post, on_progress=No
         # its own core has an id, and so has every other core it hangs on
         it, s = pair
         return id(it) in ids and all(a in landed for a in s.also)
-    while waiting or attaches:
+    while waiting or attaches or any(can_place(c[2]) for c in carried):
         ops: list[dict] = []
         roles: list[tuple] = []                    # per op: ("core", item) | ("sat", item, satellite)
         new_core_at: dict[str, int] = {}           # ref -> op index of a new_core in THIS draft
@@ -906,13 +922,27 @@ def _land_long(url: str, run: list, landed: dict[str, str], post, on_progress=No
                 op["also_target_core_ids"] = [landed[a] for a in s.also]
             ops.append(op)
             roles.append(("sat", it, s))
+        # and the ones carried from an earlier batch whose other cores have landed by now
+        for entry in [c for c in carried if can_place(c[2])]:
+            carried.remove(entry)
+            core_id, topic, s = entry
+            ops.append({"kind": "attach", "content": s.text, "topic": s.topic or topic, "target_core_id": core_id,
+                        "also_target_core_ids": [landed[a] for a in s.also]})
+            roles.append(("sat", None, s))
         if not ops:
             if later:
                 missing = sorted({it.supersedes for it in later})
                 raise ValueError(f"{len(later)} long item(s) supersede a ref that is not an earlier long "
                                  f"item in this store's seed: {', '.join(missing[:6])}")
-            raise ValueError(f"{len(attaches)} satellite(s) wait on a core the review returned no id for, "
-                             f"or on another core they also hang on that never landed in this store")
+            # Nothing can be placed. An episode whose OWN core has its id is only
+            # waiting on another core it also hangs on: that is carried forward.
+            homed = [(it, s) for it, s in attaches if id(it) in ids]
+            if len(homed) < len(attaches):
+                raise ValueError(f"{len(attaches) - len(homed)} satellite(s) wait on a core the review "
+                                 f"returned no id for")
+            carried.extend((ids[id(it)], it.topic, s) for it, s in homed)
+            attaches = []
+            break
         did = (post(url, "/drafts", {"summary": "seren-probe seed", "operations": ops}) or {}).get("id", "")
         review = post(url, f"/drafts/{did}/review",
                       {"decisions": [{"op": i, "verdict": "approve", "restate": False} for i in range(len(ops))]})
@@ -933,6 +963,10 @@ def _land_long(url: str, run: list, landed: dict[str, str], post, on_progress=No
         if on_progress:
             on_progress(len(ops))
         waiting = later
+    if last and carried:
+        missing = sorted({a for _c, _t, s in carried for a in s.also if a not in landed})
+        raise ValueError(f"{len(carried)} satellite(s) also hang on a core that never landed in this store: "
+                         f"{', '.join(missing[:6])}")
     return out
 
 

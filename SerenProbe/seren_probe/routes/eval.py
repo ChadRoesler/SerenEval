@@ -345,7 +345,8 @@ async def seed_eval(request: Request):
             from ..runtime import keys as _keys
             cfg = getattr(request.app.state, "config", None)
             live_import_report = await run_in_threadpool(
-                lambda: import_live_stores(topo, ts["url_of"], key_of=lambda name: _keys.resolve(name, cfg)))
+                lambda: import_live_stores(topo, ts["url_of"], post=_post,      # guarded, and a draft's own budget
+                                           key_of=lambda name: _keys.resolve(name, cfg)))
     except Exception as exc:
         logger.error("Seed-only run failed: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc))

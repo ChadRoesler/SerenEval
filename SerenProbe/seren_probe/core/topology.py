@@ -58,6 +58,24 @@ REGRADE_KNOBS: dict[str, type] = {
     # superseded (satellite_*). Packet-coupled: live sweep only.
     "edges_enabled": bool, "edge_budget": int,
     "satellite_edges_enabled": bool, "satellite_budget": int,
+    # WHAT THE CALLOSUM HAS GAINED SINCE (added 2 Dec 2026, when a config over a copy
+    # of someone's own stores could not make two corpora differ by any of these: each
+    # was "unknown - ignoring"). All packet-coupled: live sweep only.
+    # The page: how many tokens a search is packed to when the caller names no budget.
+    # The share knobs below only act on a page, so a column that tests them sets this.
+    "budget_tokens": int,
+    # Room for a core's satellites on a page, how it grows with the page, which cores
+    # bring them, how many each, and which ones.
+    "satellite_share": float, "satellite_share_from": int, "satellite_share_full": int,
+    "satellite_top": int, "satellites_per_core": int, "satellite_order": str,
+    # A fact's reasons (what it rests on), riding after the packet.
+    "citation_edges_enabled": bool, "citation_budget": int, "citation_top": int,
+    # Edges by NAME (a fact's project and key against a memory's topic tags), which
+    # rows may radiate edges, when a name is on everything, and how edges are ordered
+    # and vouched for.
+    "name_budget": int, "edge_rows": str, "name_share": float,
+    "edge_order": str, "edge_witness": bool, "witness_share": float,
+    "name_near": float, "name_strong": float,
 }
 
 # Knobs that need a CAPABILITY the SCC may not have. Sweeping one against an SCC
@@ -78,6 +96,12 @@ KNOBS_NEEDING_CAPABILITY: dict[str, str] = {
                                 "superseded, marked after the packet). An SCC from before them "
                                 "ignores the field."),
     "satellite_budget": ("the satellite-edge budget. Same capability as satellite_edges_enabled."),
+    **{knob: (f"`{knob}`, a Corpus Callosum knob from after October 2026. An SCC from before it ignores "
+              f"the field, and every row it should move comes out the same.")
+       for knob in ("budget_tokens", "satellite_share", "satellite_share_from", "satellite_share_full",
+                    "satellite_top", "satellites_per_core", "satellite_order", "citation_edges_enabled",
+                    "citation_budget", "citation_top", "name_budget", "edge_rows", "name_share", "edge_order",
+                    "edge_witness", "witness_share", "name_near", "name_strong")},
 }
 
 
@@ -507,6 +531,11 @@ FED_FIELD: dict[str, str] = {
     "hops": "hops", "hop_terms": "hop_terms", "hop_budget": "hop_budget",
     "edges_enabled": "edges_enabled", "edge_budget": "edge_budget",
     "satellite_edges_enabled": "satellite_edges_enabled", "satellite_budget": "satellite_budget",
+    # the Callosum's own names, as it reads them (see REGRADE_KNOBS)
+    **{knob: knob for knob in ("budget_tokens", "satellite_share", "satellite_share_from", "satellite_share_full",
+                               "satellite_top", "satellites_per_core", "satellite_order", "citation_edges_enabled",
+                               "citation_budget", "citation_top", "name_budget", "edge_rows", "name_share",
+                               "edge_order", "edge_witness", "witness_share", "name_near", "name_strong")},
 }
 # Knobs that are PER-STORE overrides on a member rather than federation-level.
 STORE_FIELD: dict[str, str] = {"loci_weight": "weight", "loci_floor": "floor",

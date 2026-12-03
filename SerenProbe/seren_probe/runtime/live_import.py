@@ -165,10 +165,11 @@ def import_loci_report(live_url, target_url, *, post=_post, get=_get, delete=_de
     Returns {facts: live values, history: values superseded where they stood,
     moved: values moved to a new address, flattened: moves a target without
     /fact/move took as a new fact and a forget, forgotten: keys retired with no
-    successor}."""
+    successor, cited: the citations between live facts (what each rests on)
+    copied across, cites_refused: the ones the target would not take}."""
     data = get(live_url, "/facts", {"include_superseded": True})
     facts = (data or {}).get("facts", []) if isinstance(data, dict) else []
-    rep = {"facts": 0, "history": 0, "moved": 0, "flattened": 0, "forgotten": 0}
+    rep = {"facts": 0, "history": 0, "moved": 0, "flattened": 0, "forgotten": 0, "cited": 0, "cites_refused": 0}
     moves = True        # until the target turns out to have no /fact/move
     for kind, r, prev in _replay(facts):
         # A retired row's why_changed is why IT stopped being the answer: it rides on
@@ -209,6 +210,26 @@ def import_loci_report(live_url, target_url, *, post=_post, get=_get, delete=_de
             post(target_url, "/fact", body)
             rep["history"] += prev is not None
         rep["facts"] += r.get("superseded_at") is None
+    # WHAT EACH FACT RESTS ON, last: a citation needs both its ends live. They are
+    # what a fact brings along as its reasons, and a copy without them is a store
+    # whose facts stand alone (left out until 2 Dec 2026). A Loci from before
+    # citations has no /city and simply has none to copy.
+    try:
+        links = (get(live_url, "/city") or {}).get("links") or []
+    except Exception as e:      # noqa: BLE001
+        if not _route_missing(e):
+            raise
+        links = []
+    for ln in links:
+        body = {k: ln.get(k) for k in ("project", "key", "on_project", "on_key")}
+        if ln.get("why"):
+            body["why"] = ln["why"]
+        try:
+            got = post(target_url, "/fact/cite", body)
+            ok = not isinstance(got, dict) or got.get("ok", True)
+        except Exception:       # noqa: BLE001 - one citation the target refuses is a count, not a failed copy
+            ok = False
+        rep["cited" if ok else "cites_refused"] += 1
     return rep
 
 
@@ -272,7 +293,7 @@ def _long_items(rows) -> tuple[list, int]:
     return items, orphans
 
 
-def import_memory(live_url, target_url, *, post=_post, get=_get, delete=_delete) -> dict:
+def import_memory(live_url, target_url, *, post=_post, get=_get, delete=_delete, refs=None) -> dict:
     """Copy every short, near and long entry from a live Memory into the container
     Memory. Read-only on live (GETs only); writes only hit target_url. Returns
     per-tier counts, plus satellites, superseded cores and orphaned satellites;
@@ -282,7 +303,11 @@ def import_memory(live_url, target_url, *, post=_post, get=_get, delete=_delete)
     satellites: their words and their home are kept, the mark is not.
 
     `delete` is accepted and unused since long-term stopped going through /short
-    (19 Oct 2026); kept so callers that pass it keep working."""
+    (19 Oct 2026); kept so callers that pass it keep working.
+
+    `refs`, a dict handed in, is filled with {the id a row has in the live store:
+    the id its copy got in the target}, for every tier. That is the answer key
+    for a question that points at a real memory (expect_ref)."""
     counts = {"short": 0, "near": 0, "long": 0, "satellites": 0, "superseded": 0, "orphans": 0,
               "shared": 0, "earlier_wordings": 0}
 
@@ -291,7 +316,7 @@ def import_memory(live_url, target_url, *, post=_post, get=_get, delete=_delete)
         t = _topic(row)
         if t:
             body["topic"] = t
-        post(target_url, "/short", body)
+        _note(refs, row, post(target_url, "/short", body))
         counts["short"] += 1
 
     for row in _rows(get(live_url, "/near")):
@@ -302,14 +327,16 @@ def import_memory(live_url, target_url, *, post=_post, get=_get, delete=_delete)
         for k in ("trigger_type", "trigger_value", "expires_at"):
             if m.get(k) is not None:
                 body[k] = m[k]
-        post(target_url, "/near", body)
+        _note(refs, row, post(target_url, "/near", body))
         counts["near"] += 1
 
     rows = _rows(get(live_url, "/long", {"include_superseded": True, "include_satellites": True}))
     items, counts["orphans"] = _long_items(rows)
     if items:
         from ..core.seed_dataset import _seed_one_store
-        _seed_one_store("import", items, target_url, "memory", post)
+        part = _seed_one_store("import", items, target_url, "memory", post)
+        if refs is not None:
+            refs.update({ref: minted for ref, minted in part.refs if ref and minted})
     counts["long"] = len(items)
     counts["satellites"] = sum(len(it.satellites) for it in items)
     counts["superseded"] = sum(1 for it in items if it.supersedes)
@@ -319,7 +346,77 @@ def import_memory(live_url, target_url, *, post=_post, get=_get, delete=_delete)
     return counts
 
 
-def import_live_stores(topology, url_of, *, post=_post, get=_get, delete=_delete, key_of=None) -> dict:
+def _note(refs, live_row, answer) -> None:
+    """Record which target row a live row became, when the target said."""
+    if refs is not None and live_row.get("id") and isinstance(answer, dict) and answer.get("id"):
+        refs[live_row["id"]] = answer["id"]
+
+
+def _bind(node_name: str, mine: dict, into) -> None:
+    """A node's {live id: target id} into the map the eval reads: once under
+    "node:id" and once bare, first node to claim a bare id keeping it, exactly as
+    the seeder records a seed file's refs."""
+    if into is None:
+        return
+    for ref, minted in mine.items():
+        into[f"{node_name}:{ref}"] = minted
+        into.setdefault(ref, minted)
+
+
+def live_ref_map(topology, url_of, *, get=_get, key_of=None) -> tuple[dict, list]:
+    """{live id: target id} for every Memory node that holds a copy of a live
+    store, rebuilt WITHOUT copying again: both sides are read and each live row is
+    matched to the target row with the same words. Two rows with the same words
+    are told apart by what they are and whose they are (the same kind, hanging on
+    a core with the same words); past that they are the same row twice and are
+    matched in order. Returns (map, the live ids no target row answered to).
+
+    For the second eval on a pod and every one after, and for a pod seeded by the
+    Seed button: the map made while copying lives only in that request."""
+    out: dict = {}
+    unbound: list = []
+
+    def rows_of(read, url):
+        got = _rows(read(url, "/short", {"limit": 1_000_000})) + _rows(read(url, "/near"))
+        return got + _rows(read(url, "/long", {"include_superseded": True, "include_satellites": True}))
+    def keyed(rows):
+        words = {r.get("id"): str(r.get("content", "")) for r in rows}
+        for r in rows:
+            m = _meta(r)
+            yield r, (words.get(r.get("id"), ""), m.get("kind") or "", words.get(m.get("core_id"), ""))
+
+    for n in topology.memory:
+        if not getattr(n, "live_url", None):
+            continue
+        exact: dict[tuple, list] = {}       # (words, kind, its core's words) -> target ids
+        loose: dict[str, list] = {}         # words alone, for a row whose kind or home differs in the copy
+        for r, key in keyed(rows_of(get, url_of[n.name])):
+            exact.setdefault(key, []).append(r.get("id"))
+            loose.setdefault(key[0], []).append(r.get("id"))
+        mine: dict = {}
+        taken: set = set()
+        later: list = []
+        for r, key in keyed(rows_of(_reader(n, get, key_of), n.live_url)):
+            if not r.get("id"):
+                continue
+            waiting = [x for x in exact.get(key, []) if x not in taken]
+            if waiting:
+                mine[r["id"]] = waiting[0]
+                taken.add(waiting[0])
+            else:
+                later.append((r, key))
+        for r, key in later:                # the same words, as something else or somewhere else
+            waiting = [x for x in loose.get(key[0], []) if x not in taken]
+            if waiting:
+                mine[r["id"]] = waiting[0]
+                taken.add(waiting[0])
+            else:
+                unbound.append(r["id"])
+        _bind(n.name, mine, out)
+    return out, unbound
+
+
+def import_live_stores(topology, url_of, *, post=_post, get=_get, delete=_delete, key_of=None, refs_out=None) -> dict:
     """For every Loci/Memory node carrying a LiveStoreUrl, copy its live data into
     the container target. Returns {node_name: {kind, source, ...counts}}. Read-only
     on every live source; writes only ever hit url_of[node].
@@ -328,7 +425,10 @@ def import_live_stores(topology, url_of, *, post=_post, get=_get, delete=_delete
     a node that names one (LiveStoreKey) has it sent as the bearer on its reads.
     Every node's key is looked up BEFORE anything is copied, so a missing key
     stops the copy with nothing half-written. The report names the key a node
-    used and never its value."""
+    used and never its value.
+
+    refs_out, a dict handed in, is filled with the answer key for the copied
+    memories: {"node:live id" and bare live id -> the id its copy got}."""
     live = [(n, "loci") for n in topology.loci if getattr(n, "live_url", None)] + \
            [(n, "memory") for n in topology.memory if getattr(n, "live_url", None)]
     readers = {n.name: _reader(n, get, key_of) for n, _ in live}
@@ -338,7 +438,9 @@ def import_live_stores(topology, url_of, *, post=_post, get=_get, delete=_delete
         if kind == "loci":
             counts = import_loci_report(n.live_url, url_of[n.name], post=post, get=read, delete=delete)
         else:
-            counts = import_memory(n.live_url, url_of[n.name], post=post, get=read, delete=delete)
+            mine: dict = {}
+            counts = import_memory(n.live_url, url_of[n.name], post=post, get=read, delete=delete, refs=mine)
+            _bind(n.name, mine, refs_out)
         out[n.name] = {"kind": kind, "source": n.live_url, **counts}
         if getattr(n, "live_key", None):
             out[n.name]["key"] = n.live_key
