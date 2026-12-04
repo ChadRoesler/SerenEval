@@ -50,7 +50,8 @@ def test_surroundings_splits_coverage_by_edge_family():
     # density: relevant / rows over the top-k packet plus that family
     assert s["density_with"]["satellite-edge"] == pytest.approx((1 + 1) / (2 + 1))
     assert s["density_with"]["supersedes-edge"] == pytest.approx((1 + 0) / (2 + 1))
-    assert s["rows"] == {"packet": 2, "satellite-edge": 1, "supersedes-edge": 1, "citation-edge": 0, "topic-edge": 1}
+    assert s["rows"] == {"packet": 2, "satellite-edge": 1, "supersedes-edge": 1, "citation-edge": 0, "topic-edge": 1,
+                         "name-edge": 0, "other-edge": 0}
     assert s["chars"]["satellite-edge"] == len(SAT["content"]) + 1    # content + empty via, joined
 
 
@@ -164,3 +165,37 @@ def test_the_capture_replay_hangs_no_edges_on_its_packet():
     assert misses == 0
     assert agg["docket_coverage"] == pytest.approx(0.5)          # the core, not its satellite
     assert agg["docket_coverage_packet"] == agg["docket_coverage"]
+
+
+
+def test_a_name_edge_is_an_edge_and_so_is_a_kind_not_heard_of_yet():
+    """3 Dec 2026: a column with name edges on scored exactly like one without,
+    because a name edge was read as the eleventh ranked row."""
+    from seren_probe.core.edges import credit, edge_family, is_edge, split_edges, surroundings
+    fact = {"id": "f1", "score": 0.9, "content": "the tower is sixty feet", "metadata": {"source": "model"}}
+    name = {"id": "m7", "score": 0.0, "content": "the night the tower was measured",
+            "metadata": {"source": "name-edge", "edge_of": "f1"}}
+    later = {"id": "x1", "score": 0.0, "content": "something a newer Callosum hangs on",
+             "metadata": {"source": "witness-edge", "edge_of": "f1"}}
+    assert is_edge(name) and edge_family(name) == "name-edge" and credit(name) == "f1"
+    assert is_edge(later) and edge_family(later) == "other-edge", "never a rank, whatever it is called"
+    packet, edges = split_edges([fact, name, later])
+    assert [h["id"] for h in packet] == ["f1"] and [h["id"] for h in edges] == ["m7", "x1"]
+    s = surroundings([fact, name, later], ["measured"], k=10)
+    assert s["rows"]["name-edge"] == 1 and s["rows"]["other-edge"] == 1 and s["rows"]["packet"] == 1
+    assert s["coverage_packet"] == 0.0 and s["coverage_with"]["name-edge"] == 1.0, "what the name edge bought is counted as its own"
+
+
+
+def test_docket_coverage_is_the_mean_of_the_questions_that_name_content():
+    """3 Dec 2026: a question that names no content scored 0.0 and was averaged in,
+    so a set with no phrases at all reported a docket of 0.000 as if it were measured."""
+    from seren_probe.core.metrics import compute_metrics_batch
+    m = compute_metrics_batch([([("a", 1.0)], {"a"}), ([("b", 1.0)], {"b"}), ([("c", 1.0)], {"z"})], k=10)
+    m.docket_coverages, m.docket_densities = [1.0, None, 0.5], [0.2, None, 0.4]
+    agg = m.snapshot()["aggregate"]
+    assert agg["docket_coverage"] == pytest.approx(0.75) and agg["docket_density"] == pytest.approx(0.3)
+    assert agg["docket_graded"] == 2, "and it says how many questions that was"
+    m.docket_coverages, m.docket_densities = [None, None, None], [None, None, None]
+    agg = m.snapshot()["aggregate"]
+    assert "docket_coverage" not in agg and "docket_density" not in agg, "never measured is not a zero"

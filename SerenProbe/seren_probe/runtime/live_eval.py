@@ -789,7 +789,13 @@ def run_topology_evaluation(topology, url_of, questions, *, seed_by_store=None,
             if hits:
                 pos_tops.append(float(hits[0].get("score", 0.0) or 0.0))
             retrieved, relevant, cov, den = _grade(hits, q, kind, resolve_key, resolve_ref, k)
-            results.append((retrieved, relevant)); coverages.append(cov); densities.append(den)
+            results.append((retrieved, relevant))
+            # Docket coverage and density are read off expect_content. A question that
+            # names none cannot be graded on them: None, not the 0.0 that was averaged
+            # in until 3 Dec 2026 (a set with no phrases at all reported a docket of
+            # 0.000, and a mixed set was pulled toward zero by its ungradable half).
+            named = bool(getattr(q, "expect_content", None))
+            coverages.append(cov if named else None); densities.append(den if named else None)
             q_detail.append(_question_detail(q, hits, retrieved, relevant, kind, cov, k))
             if kind == "corpus":
                 surr.append(_surroundings(hits, q.expect_content, k, kind))

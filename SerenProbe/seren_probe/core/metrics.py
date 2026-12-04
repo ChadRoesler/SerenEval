@@ -54,10 +54,16 @@ class EvalMetrics:
             "count": n,
         }
         # Only include docket metrics if there are actual values
-        if self.docket_coverages:
-            result["docket_coverage"] = sum(self.docket_coverages) / n
-        if self.docket_densities:
-            result["docket_density"] = sum(self.docket_densities) / n
+        # Over the questions that NAME content (None: the question names none and
+        # cannot be graded on this). With none, there is no docket figure at all:
+        # a 0.000 here used to mean "never measured" as often as "found nothing".
+        cov = [c for c in self.docket_coverages if c is not None]
+        den = [d for d in self.docket_densities if d is not None]
+        if cov:
+            result["docket_coverage"] = sum(cov) / len(cov)
+            result["docket_graded"] = len(cov)
+        if den:
+            result["docket_density"] = sum(den) / len(den)
         return result
 
     def snapshot(self) -> dict:

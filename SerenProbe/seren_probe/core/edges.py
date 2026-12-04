@@ -22,13 +22,23 @@ from __future__ import annotations
 
 from .metrics import normalize_text
 
-EDGE_SOURCES = ("satellite-edge", "supersedes-edge", "citation-edge", "topic-edge")
+# The kinds of marked row the Callosum hangs after the packet. name-edge (an episode
+# tagged with a fact's name) has existed since 25 Nov 2026 and was missing here until
+# 3 Dec: a name edge was read as a RANKED row, so it sat at ranks 11 and 12 behind a
+# ten-row packet, moved no @10 score, was listed under no family and credited nothing.
+# A column with name edges on scored exactly like one without.
+OTHER_EDGE = "other-edge"
+EDGE_SOURCES = ("satellite-edge", "supersedes-edge", "citation-edge", "topic-edge", "name-edge", OTHER_EDGE)
 
 
 def edge_family(h: dict):
-    """The edge family a hit belongs to, or None for a ranked row."""
+    """The edge family a hit belongs to, or None for a ranked row. A source ending
+    in "-edge" that is not in the list yet is still an edge (other-edge): the next
+    kind the Callosum adds must never be ranked while this list catches up."""
     src = (h.get("metadata") or {}).get("source")
-    return src if src in EDGE_SOURCES else None
+    if src in EDGE_SOURCES:
+        return src
+    return OTHER_EDGE if isinstance(src, str) and src.endswith("-edge") else None
 
 
 def is_edge(h: dict) -> bool:
